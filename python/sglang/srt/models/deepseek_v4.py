@@ -4633,11 +4633,15 @@ class DeepseekV4DecoderLayer(nn.Module):
                 world_size=self.mlp.tp_size,
                 precomputed=precomputed,
             )
-            # ↑ 【MoE post】两种走法：
-            #   · out 是 MoEOutput 且 is_deferred_finalize(out.routed) 且形状允许
-            #       → 走同一个集合通信 kernel（finalize + shared add + all-reduce，
-            #         若给了 next 还会顺手量化下一层的输入）
-            #   · 否则 → 自己 finalize，然后 _post_fusion
+            # ↑ 【MoE post】三种走法（新分支加了 Mega mHC 边界）：
+            #   ① Mega 边界：next.hc 非 None 且 fn_packed 已备好、mode 允许、
+            #      y/residual 都是 bf16 → mhc_mega_boundary 一次算完
+            #      post + norm + 量化 + 下一个 combine，并【返回 stats】
+            #      （下一层的 run_ffn_hc 正是从 state.stats 取它，省一次重算）
+            #   ② deferred finalize：out 是 MoEOutput 且 is_deferred_finalize(out.routed)
+            #      且形状允许 → 走集合通信 kernel（finalize + shared add + all-reduce，
+            #      若给了 next 还会顺手量化下一层的输入）
+            #   ③ 否则 → 自己 finalize，然后 _post_fusion
 
         return run_ffn_hc(run_attn_hc(state))
         # ↑ 顺序固定：attn 子层 → ffn 子层。

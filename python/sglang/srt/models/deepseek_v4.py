@@ -932,6 +932,32 @@ bcg_deepseek_v4_attention_with_output = eager_on_graph(True)(
 
 def deepseek_v4_low_ratio_sources(layer, x, q_lora, positions) -> None:
     # The compressor and prefill indexer sync with the host, like the attention.
+    #
+    # 本函数 = 块 3 的 BCG 变体，只做三件事：取 forward_batch、裁掉 padding 行、
+    # 转手给 backend 的统一入口；它自己不理解 compressor / indexer。
+    #
+    # 调用链（运行时唯一入口，自顶向下）：
+    #   MqaAttentionBase.forward() :2849
+    #     └─ 块 3 :2699（ratio 1/2 且本层有 compressor 或 indexer）
+    #          └─ :2709 bcg_deepseek_v4_low_ratio_sources
+    #                （= eager_on_graph(True)(本函数)，:955 定义）
+    #                成立条件：extend + is_in_breakable_cuda_graph()
+    #                        + backend 没有 low_ratio_prefill_graph
+    #                ★ 后一条是互斥判据：图内已有 prefill graph 时这条链已经录进
+    #                  图里，再调 eager 版会让图内/图外各排一次顺序。
+    #                └─ 本函数 :942 → get_attn_backend().forward_low_ratio_sources
+    #                                → 是否再进 _forward_low_ratio_sources_cp，
+    #                                  由 backend 内部按 prefill CP 判定。
+    #
+    # ratio 1/2 的 source 层在注意力之前要做两件事：跑压缩器（写 C1/C2）、
+    # 跑 indexer（打分 + top-k 选块）。入口统一在 backend 的
+    # forward_low_ratio_sources :4476，它再按是否 prefill CP 分成两条路：
+    #   · 无 CP：直接对本地行跑（backend.forward_low_ratio_sources 主体）
+    #   · 有 CP：走 _forward_low_ratio_sources_cp —— 那里有一条关键事实：
+    #            "Every rank writes the whole prompt's compressed state"
+    #            即压缩器读的是 all-gather 后的全序列，每个 rank 都写一份完整
+    #            压缩状态（这正是不开 LayerSplit 时 KV 不省的原因），
+    #            而 indexer 只对本地 query 行打分（这部分随 CP 摊薄）。
     forward_batch = get_tc_piecewise_forward_context().forward_batch
     real_num_tokens = forward_batch.global_num_token_non_padded_cpu
     if real_num_tokens == 0:
@@ -1056,6 +1082,23 @@ class MqaAttentionBase(nn.Module):
         else:
             wo_a_quant_config = None
 
+        # ★ 谁命中融合（构建 self.wqkv_a）、谁不命中（构建 wq_a + wkv）
+        #   开关只有两处：
+        #     · env  SGLANG_OPT_FUSE_WQA_WKV（environ.py，默认 True）
+        #     · 构造参数 fuse_wqa_wkv（None 时取 env；逐层可覆盖）
+        #   全仓唯一的显式覆盖是 DSpark 草稿层：
+        #     deepseek_v4_dspark.py:197  fuse_wqa_wkv=False
+        #   ⇒ HCU 的主模型层【没有】任何关闭它的代码，
+        #     所以走融合分支：一次 GEMM 出 [T, q_lora_rank+head_dim]。
+        #
+        # ★ 权重是"加载时合并"的：checkpoint 里仍是 wq_a / wkv 分开，
+        #   load_weights 用 cache_wqkv_a_weight 把同一层的 .wq_a.* 与 .wkv.*
+        #   扣在同一个 key 下（shard_key = "q"/"kv"），两者都到齐后调
+        #   _fuse_deepseek_v4_wqkv_a_pair → torch.cat([q, kv], dim=0)，
+        #   拼成 .wqkv_a.*（dim 0 = 输出维，即 [W_aq; W_akv]）。
+        #   GGUF 的 qweight_type 是个标量，合并前会校验两者类型一致。
+        #   量化权重同样处理（weight_scale_inv / weight_scale / qweight 都在
+        #   同一张表里按 dim 0 拼接，因为 scale 是 per-output-channel 的）。
         self.fuse_wqa_wkv = fuse
         self.wo_a_fp8 = fp8
         self.wo_a_channelwise_fp8 = channelwise_fp8.enabled(quant_config)
@@ -1381,6 +1424,49 @@ class MQALayer(MqaAttentionBase):
                 )
         elif self.compress_ratio in (1, 2):
             # The layers in between read both through the attention backend.
+            #
+            # ★ 这里是"为什么后面的层会用到前面层的 indexer"的答案：
+            #   本模型不是"每层各算一份压缩状态和一份 top-k"，而是【按家族共享】。
+            #   只有两类层有对应模块，其余层两者都不建：
+            #     · layer_id ∈ kv_source_layer_ids     → 建 compressor（写 C1/C2）
+            #     · layer_id ∈ index_source_layer_ids  → 建 indexer（算 top-k 选块）
+            #   "in between" 的层（既不是 kv 源也不是 index 源）什么都不建，
+            #   它们的注意力直接读 backend 元数据里【已经算好】的那份。
+            #
+            # ★ 共享靠"按 ratio 分配 buffer"实现，不是按层：
+            #     DSV4AttnMetadata 里是 c1_sparse_* / c2_sparse_*（每个压缩比一份）
+            #     访问器签名 sparse_page_indices(self, compress_ratio) 里【没有
+            #     layer_id】—— 这本身就说明同一 ratio 的所有层看的是同一份。
+            #
+            # ★ 官方 config（DeepSeek-V4.1-Flash）里这两个列表是：
+            #     kv_source_layer_ids    = [2, 8, 14, 20]          （4 层）
+            #     index_source_layer_ids = [2, 8, 14, 20, 24, 28, 32, 36]（8 层）
+            #     compress_ratios        = [0,0, 2×18(层2..19), 1×20(层20..39), 0×3(MTP)]
+            #     candidate_source_layer_id = 20, candidate_topk_blocks=2048,
+            #     candidate_block_size=8, index_topk=512, sliding_window=128
+            #   按架构（CSA2）四类层，正好与本处的 if 对应：
+            #     window  层 0,1            ratio 0，两者都不建（只做滑窗）
+            #     Full    层 2,8,14,20      既是 kv_source 又是 index_source → 两者都建
+            #     Reindex 层 24,28,32,36    只在 index_source → 只建 indexer（自带打分）
+            #     Reuse   其余 30 层        两者都不建 → 读最近一次刷新的结果
+            #   所以"同 ratio 有多个 index 源"并非冲突：每个 index 源会刷新它之后
+            #   那一段 Reuse 层的选择（就近向上绑定最近的源，见池的 source_layer_of）。
+            #
+            # ★ 这套共享省下什么（1M 上下文下的账，按 layer / entry 计）：
+            #     压缩 KV   38 个需压缩层各存一份 = 30.4M 条目
+            #               → 只 4 个 kv_source 存（ratio2 三份 + ratio1 一份）
+            #               = 2.62M 条目，省 11.6×
+            #     index-K   同上，38 份 → 4 份（只有 kv_source 有 wk/k_norm）
+            #     打分      38 层全池 = 124.6B MAC
+            #               → 8 个 index_source（4 全池 + 4 候选池）= 11.0B MAC，省 11.3×
+            #               其中两级检索单独贡献 27.9B → 11.0B（Reindex 只在
+            #               2048×8=16384 条候选里搜，成本与上下文长度无关）
+            #   一句话：省的是"每层各算一份、各存一份"的重复；
+            #   代价是 Reuse 层用【邻居算出的选择】，而不是自己算的。
+            #
+            # ★ 晚层（ratio 0，既不是 kv 源也不是 index 源）同样读这份 buffer，
+            #   这就是 enter_late_layer_tail 必须把 sparse 三件套按尾行拷过去的原因
+            #   （见 deepseek_v4_backend.py 的六步说明）。
             if self.layer_id in config.kv_source_layer_ids:
                 self.compressor = DeepseekV41Compressor(
                     hidden_size=config.hidden_size,
@@ -1491,6 +1577,35 @@ class MQALayer(MqaAttentionBase):
     def _normalize_q_lora(
         self, q: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor | Mxfp8SwizzledInput]:
+        """把 q_lora 做 RMSNorm，并【同时产出两份表示】。
+
+        数学（在 rank 维 r = q_lora_rank 上，per token）：
+            q̃ = q / sqrt(mean(q²) + ε) ⊙ γ_q          ← self.q_norm 就是 RMSNorm(r)
+
+        为什么必须两份：
+          · 第一份（bf16）给 **indexer** —— 它要拿原始精度的隐藏态算相似度/
+            打分，量化过的输入会让 top-k 选块偏移；
+          · 第二份（量化）给 **wq_b** —— 那是一个 fp8/int8 的量化 GEMM，
+            吃的是按 GEMM 后端要求的布局（如 FlashInfer 的 128x4 swizzle）。
+          两份在同一个 launch 里算出来，省一次遍历 q̃。
+
+        三条路径（谁命中看平台/后端）：
+          ① _is_hip（含 HCU）→ _hip.q_norm_for_wq_b，内部再分四种：
+               gfx95 fake-quant / HCU W8A8-FP8（rms_norm_fp8_operand）/
+               HCU W8A8-INT8·W4A8（rms_norm_int8_operand）/ 纯 bf16 norm
+             —— 该函数里对 wqkv_a 切片会先 .contiguous()：in-place 量化不能
+                写回别人的内存（q 可能是 wqkv_a[:, :r] 的视图）。
+          ② CUDA + V4.1 + Blackwell + 小批（≤8 行）→ rmsnorm_mxfp8
+             一个 Triton launch 出 (y_bf16, y_fp8, y_scale_swizzled)，
+             scale 按 FlashInfer 128x4 布局（buffer 大小 (k/32)*128，
+             行数被 padding 到 128）。
+             为什么不走大批：该 kernel 的 assert 是 0 < m ≤ 8 —— 只覆盖
+             decode / verify 的典型行数，prefill 走下面的兜底。
+          ③ 兜底 → q_norm(q)，返回 (q, q)
+             ★ 两个返回值是【同一个张量】的别名：下游若对第二份做 in-place
+               量化，会同时改掉 indexer 要读的第一份。这是"不量化"时的隐含
+               契约 —— 命中量化分支时才是两块独立内存。
+        """
         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
         if _is_hip:
             return _hip.q_norm_for_wq_b(self, q)
@@ -1982,6 +2097,45 @@ class MQALayer(MqaAttentionBase):
 
         return q
 
+    # 【_forward_prepare 总览】本函数是"算 Q/K/V 并落到 KV 池"的唯一入口。
+    #   A. 选 QKV 路径：融合 norm+RoPE+写 KV，还是逐段 —— 块 1 / 块 2
+    #   B. V4.1 的 C1/C2 source 层额外跑压缩器与 indexer —— 块 3 / 块 3'
+    #   C. HCU 上发起 LayerSplit 预取（与 Q 投影重叠）—— 块 4
+    #   D. 返回 (q, kv)：kv 非 None 表示"还没写"，由 backend 在 attention 内写
+    #
+    #   ★ 压缩器在 CP 下读的是 all-gather 后的全序列（每个 rank 各写一份完整状态），
+    #     这是"CP 不省 KV"的来源；真正省显存的是 LayerSplit。
+    #     而 indexer 只算本地 query 行，才是 CP 提速的主要来源。
+    #
+    # ==================================================================
+    # 决策链（自上而下四层判断，每层减少一种可能）
+    # ==================================================================
+    #   ① q_a 投影：fuse_wqa_wkv ? 一次 GEMM 出 (q_lora, kv) : 两次独立投影
+    #        ↓
+    #   ② 形态开关：unified / fp8_2buff / is_decode
+    #      再由它们推出 fuse_verify、fuse_verify_fp8、fuse_prefill
+    #        ↓
+    #   ③ do_fused_qk_norm_rope = not layer_split_cp and (
+    #          (unified and (decode|verify|prefill)) or (非unified and 模型开关) )
+    #        · 真 → 块 1：一次 kernel 做 q_b + QK-norm + RoPE + （可选）写环
+    #        · 假 → 块 2：逐段做，KV 写入的归属再按 4 个子分支决定
+    #        ↓
+    #   ④ 出口 kv 的语义（决定 backend 写不写 KV）
+    #        kv 非 None → 还没写（或只写了半套），backend 在 attention 内按因果位置写
+    #        kv is None → 已写完，backend 跳过 store_cache
+    #
+    #   ★ HCU 不走块 1（这点容易想当然）：
+    #     self.use_fused_qk_norm_rope = _is_hip and not _is_hcu and _hip.use_...
+    #     ↑ 定义里显式排除 HCU，所以该开关在 HCU 上【恒 False】；
+    #     于是 "非 unified + 模型开关" 那一支恒假 → do_fused_qk_norm_rope 恒假
+    #     → HCU 一律走块 2（逐段），与是否开 LS 无关。
+    #   走块 1 的是：HIP 非 HCU（gfx95/gfx1250），或 CUDA + unified_kv 的配置。
+    #
+    #   ★ 一个容易混的点：块 1 里的"融合"与 PR 里说的"多流"是两件事。
+    #     块 1 = 把 q_b/QK-norm/RoPE/写环 合成一个 kernel（算子融合）；
+    #     多流 = 把 KV 写/压缩器放到旁路流与 Q 投影并行（调度重叠）。
+    #     HCU 两者都拿不到：use_fused_qk_norm_rope 在 HCU 上恒 False
+    #     （定义里 `_is_hip and not _is_hcu`），所以 HCU 走逐段。
     def _forward_prepare(
         self,
         x: torch.Tensor,
@@ -1995,14 +2149,69 @@ class MQALayer(MqaAttentionBase):
         k_rope_out: Optional[torch.Tensor] = None,
         overlap_layer_split_prefetch: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        # ── 入参：x 是子层输入 [T, H]；x_quant 是上游已量化好的副本（可省一次量化）
         x_linear = x_quant if x_quant is not None else x
+        # ── q_a：先压到 q_lora_rank（V4 的 MLA 低秩投影）
+        #   fuse_wqa_wkv 时 wq_a 与 wkv 合成一个 GEMM，一次出两样：
+        #     前 q_lora_rank 列 = q_lora，其余列 = kv（后面块 1/块 2 直接切）
+        #   否则两次独立投影，qkv_a 置 None（后面按 kv is None 走另一支取 KV）
+        #
+        # ==================================================================
+        # 数学：MLA 的两条低秩投影，以及"融合"到底是什么
+        # ==================================================================
+        #   记号：x ∈ R^{T×d}（d = hidden = 5120）
+        #         r = q_lora_rank（Q 的低秩维）
+        #         h = head_dim = qk_nope_head_dim + qk_rope_head_dim
+        #                      = 512 + 64 = 576   （压缩 KV 的宽度：c_KV 512 + k_pe 64）
+        #
+        #   ① 不融合：两个独立矩阵、两次 GEMM
+        #        q_a = x · W_aq^T          W_aq ∈ R^{r×d}
+        #        kv  = x · W_akv^T         W_akv ∈ R^{h×d}
+        #
+        #   ② 融合：把两个权重【竖着拼】成一个矩阵，一次 GEMM
+        #        W_fused = [ W_aq ; W_akv ] ∈ R^{(r+h)×d}
+        #        x · W_fused^T = [ x·W_aq^T | x·W_akv^T ] = [ q_a | kv ]
+        #      ★ 数学上完全等价（分块矩阵乘法），拼接发生在【权重侧】，
+        #        是离线做的，forward 里看不出差别 —— 只少一次启动、少读一遍 x。
+        #
+        #   ③ 下游各自怎么用（形状串起来，以 V4.1 Flash 的 r=1280 为例）
+        #        qkv_a         [T, 1280+576=1856]
+        #        ├─ q_lora     [T, 1280]  = qkv_a[:, :1280]
+        #        │    → q_norm(1280) → 可选 fp8 量化 → wq_b
+        #        │    → q        [T, n_heads*576] → view [T, n_heads, 576]
+        #        └─ kv         [T, 576]   = qkv_a[:, 1280:]
+        #             → kv_norm(576) → 拆 [T,512] 的 c_KV 与 [T,64] 的 k_pe
+        #             （MLA：V 复用 c_KV，不单独投影；num_key_value_heads == 1）
+        #
+        #   ④ 收益
+        #        · 少一次 kernel 启动；
+        #        · x [T, d] bf16 只读一遍（两次 GEMM 各读一遍）：
+        #            T=8192 时 x ≈ 84 MB/层，40 层 ≈ 3.4 GB，按 3 TB/s ≈ 1 ms；
+        #        · 一次 GEMM 的 N=1856（vs 1280 / 576 两次），权重加载更连续。
+        #
+        #   ⑤ 代价（★ 这条最影响读代码）
+        #        融合后 kv 是 qkv_a 的【非连续切片】：stride = 1856，
+        #        而写 KV cache / all-gather / 压缩器都要求连续布局
+        #        → 后面到处出现的 kv.contiguous() 就是为它付的账。
+        #        不融合时 kv 是独立张量，本来就连续，不需要这次拷贝。
+        #
+        #   ⑥ 开关
+        #        SGLANG_OPT_FUSE_WQA_WKV 默认 True；构造参数 fuse_wqa_wkv
+        #        可逐层覆盖（见 MQALayer.__init__ 里 `fuse:` 的判定，
+        #        融合建 self.wqkv_a，否则建 self.wq_a + self.wkv）。
         if self.fuse_wqa_wkv:
+            # 一次 GEMM 出 [T, r+h]，这里只取前 r 列作 q_lora
             qkv_a, _ = self.wqkv_a(x_linear)
             q_lora = qkv_a[..., : self.q_lora_rank]
         else:
+            # 独立投影：q_lora 自己算；kv 留到后面 wkv(x) 再算，
+            # 所以这里把 qkv_a 置 None，块 1/块 2 会走 `kv, _ = self.wkv(...)` 那一支
             q_lora, _ = self.wq_a(x_linear)
             qkv_a = None
 
+        # ── 两个"这批是不是 CP"的判定，注意二者不同源：
+        #   use_cp         ：本批真的在做 CP（HCU 走 legacy DSA CP，非 HCU 走策略 CP）
+        #   layer_split_cp ：池是 LS 池 + 本批是 CP extend（= 要做跨 rank 借 KV）
         # HCU shards inputs through legacy DSA CP, not the generic CP strategy.
         use_cp = (
             dsa_use_prefill_cp(forward_batch)
@@ -2013,6 +2222,7 @@ class MQALayer(MqaAttentionBase):
             is_cp_cache_layer_split_deepseek_v4_pool(get_token_to_kv_pool())
             and forward_batch.forward_mode.is_context_parallel_extend()
         )
+        # kv 的类型声明放这里：它在两条主路径里分别被赋成"待写"或 None
         kv: Optional[torch.Tensor]
 
         from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
@@ -2020,6 +2230,10 @@ class MQALayer(MqaAttentionBase):
             is_unified_kv_triton,
         )
 
+        # ── 三个"形态"开关，后面所有分支都由它们组合出来：
+        #   unified   ：是否走 unified_kv 池布局（env 默认关 → 典型 HCU 部署为 False）
+        #   fp8_2buff ：池是否 fp8 双缓冲（要求 unified + env + gfx95）
+        #   is_decode ：decode 或 idle（idle 指 DP-attention 里的空 rank）
         unified = is_unified_kv_triton()
         fp8_2buff = is_unified_kv_fp8()
         is_decode = forward_batch.forward_mode.is_decode_or_idle()
@@ -2059,11 +2273,31 @@ class MQALayer(MqaAttentionBase):
             and not is_decode
             and not forward_batch.forward_mode.is_target_verify()
         )
+        # ── 最终开关：走"融合"（块 1）还是"逐段"（块 2）。两个大前提：
+        #   ① not layer_split_cp
+        #        LS 下要借别的 rank 的 KV，融合 kernel 的"就地写本 rank 槽位"
+        #        语义不成立（写谁、写到哪都要靠 staging 决定）→ 必须先逐段
+        #        ★ is_context_parallel_extend() 名字有迷惑性：它对 EXTEND / MIXED
+        #          都返回 True（不只是 CP v2 的批），所以"LS 池 + 任意 prefill"
+        #          就已命中这条，不需要真跑在 CP 下。
+        #   ② 二选一：
+        #      unified   → decode / verify / prefill 三种融合 arm 任一可用即可
+        #      非 unified → 看模型开关 self.use_fused_qk_norm_rope
+        #        ★ 该开关在 HCU 上恒 False（`_is_hip and not _is_hcu`），
+        #          所以 HCU 这一支恒假 → HCU 一律走块 2，与 LS 无关。
+        #          走块 1 的是 HIP 非 HCU / CUDA+unified_kv 的配置。
         do_fused_qk_norm_rope = not layer_split_cp and (
             (unified and (is_decode or fuse_verify or fuse_prefill))
             or (not unified and self.use_fused_qk_norm_rope)
         )
 
+        # 【块 1】融合路径：一次 kernel 完成 QKV 投影 + QK-norm + RoPE + 写 KV 池。
+        #   ★ HCU 走不到这里（use_fused_qk_norm_rope 在 HCU 上恒 False，
+        #     且开了 LS 时 layer_split_cp 也会短路）。这条是给 HIP 非 HCU
+        #     （gfx95/gfx1250）或 CUDA+unified_kv 的配置用的。
+        #   写入在 kernel 内部完成，所以返回的 kv=None。
+        #   里面再按平台/量化形态分几个 arm（gfx95 / gfx1250 / unified），彼此只在
+        #   buffer 布局上有差别，语义一致。
         if do_fused_qk_norm_rope:
             if _is_gfx95_supported or _is_gfx1250_supported:
                 q_for_wqb, q_lora = _fused_rmsnorm_fp8_quant(
@@ -2084,6 +2318,16 @@ class MQALayer(MqaAttentionBase):
 
             token_to_kv_pool = get_token_to_kv_pool()
             swa_rope_cache = None
+            # ── 下面 4 个 arm 只决定两件事（语义都是同一个 kernel 调用）：
+            #      · kernel 要不要【自己写环】（swa_cache/swa_loc 是否为 None）
+            #      · 写到哪、按什么行格式写（swa_page_size / bf16_store / fp8_2buff）
+            #   组合表：
+            #     unified + verify   → 不写环，只做 norm+RoPE，kv 交回 backend 写
+            #                          （因果掩码靠 backend 的 per-token index 流）
+            #     unified + prefill  → 不写环（本 chunk 是 extend 区，环由 backend 事后写）
+            #     unified + decode   → 写 unified 环（swa_loc 由 backend 每 forward 算一次）
+            #     非 unified         → 写普通 SWA 缓冲；CP 时本 rank 只有局部行，
+            #                          必须先 all-gather 成全局序才能落到全局槽位
             if unified and fuse_verify:
                 # Target-verify runs through the unified_kv decode path. The
                 # backend writes the current chunk's KV into the ring *before*
@@ -2172,14 +2416,21 @@ class MQALayer(MqaAttentionBase):
             # current chunk (attn_k = kv) and save_kv_cache = kv is not None lets
             # the backend do its normal causally-indexed store into the ring
             # before the decode kernel runs -- exactly as the unfused path did.
+            # ── 出口三选一：决定 kv 是否为 None（= 谁负责写 KV）
             if unified and (fuse_prefill or fuse_verify_fp8):
                 # The packed nope half rides out on the kv slot -- attention
                 # takes it as attn_k and save_kv_cache stays on so the backend
                 # does the ring write. Its rope half went to the caller's buffer,
                 # which has no second return slot here. Prefill's write lands
                 # after attention, verify's before it; both read this pair.
+                # ↑ 打包后的 nope 半借 kv 槽位带出去，rope 半在调用方缓冲里；
+                #   于是 kv 非 None → 调用方保持 save_kv_cache=True，
+                #   backend 按自己的时序把这一对写进环（prefill 在 attention 之后、
+                #   verify 在之前）。这里只有"一个返回槽"，所以只带 nope 半。
                 kv = k_nope_out
             elif not unified and use_cp:
+                # 非 unified + CP：本 rank 只握有局部行，
+                # 必须先 all-gather 回全局序，再让 backend 写（每 rank 各写一份）
                 kv = cp_materialize_global_token_order(
                     kv.contiguous(),
                     forward_batch,
@@ -2191,7 +2442,11 @@ class MQALayer(MqaAttentionBase):
                     forward_batch=forward_batch,
                 )
             elif not (unified and fuse_verify):
+                # 其余情形 kernel 自己已经把环写完（swa_cache/swa_loc 都非 None）
+                # → 返回 None，告诉 backend"别再写一遍"
                 kv = None
+            # 注：unified + verify（非 fp8）时三支都不进，kv 保持"待写"状态，
+            #     正是把"norm+RoPE 已做、环还没写"这件事交给 backend
         elif _is_npu:
             q_lora = self.q_norm(q_lora)
             q, _ = self.wq_b(q_lora)
@@ -2229,27 +2484,80 @@ class MQALayer(MqaAttentionBase):
             kv = None
             if q_out is not None:
                 q_out.copy_(q)
+        # 【块 2】非融合路径：逐段做投影 / norm / RoPE，KV 可能留给 backend 在
+        #   attention 时统一写（此时返回值 kv 非 None）。
         else:
+            # ==============================================================
+            # 【块 2】对应的公式：Q 侧的【上投影 / decompression】
+            # ==============================================================
+            #   块 1/块 2 之前已经算完的是【下投影】（VAE 式的低秩压缩）：
+            #       q_a = x · W_aq^T     W_aq ∈ R^{r×d},  r = q_lora_rank = 1280
+            #   这里开始把它【展开】回 per-head 空间：
+            #
+            #   ① norm（作用在 rank 维 r 上，per token）
+            #        q̃_a = RMSNorm_{γ_q}(q_a) = q_a / sqrt(mean(q_a²)+ε) ⊙ γ_q
+            #      代码：self.q_norm = RMSNorm(q_lora_rank) → _normalize_q_lora
+            #      返回两个值：
+            #        q_lora     = bf16 的 q̃_a  ← 给 indexer 打分用（要原始精度）
+            #        q_for_wqb  = 量化后的 q̃_a ← 给 wq_b 的 GEMM 用（fp8/int8）
+            #      ★ 为什么要两份：indexer 要 bf16 的隐藏态算相似度，
+            #        而 wq_b 是量化 GEMM，吃的是 fp8/int8 操作数。
+            #        HCU 上这两件事在同一个 launch 里做
+            #        （rms_norm_fp8_operand / rms_norm_int8_operand）。
+            #
+            #   ② 上投影（这就是 W_b，与下投影不是同一个矩阵）
+            #        q = q_for_wqb · W_b^T   W_b ∈ R^{(n_h·h)×r},  h = 576
+            #        q → view [T, n_h, h]    每头 576 = q_nope 512 + q_pe 64
+            #
+            #   ③ RoPE（只作用在最后 qk_rope_head_dim = 64 维）
+            #        q[:, :, -64:] ← RoPE(q[:, :, -64:], positions)
+            #      若 self.q_head_norm：每 head 先做 RMSNorm(576) 再 RoPE
+            #        （fused_q_norm_rope 一个 kernel 做完）
+            #
+            #   ★ 注意：KV 侧【没有】上投影。MLA 的压缩 KV 本身就是最终表示：
+            #        kv [T, 576] = [ c_KV 512 | k_pe 64 ]
+            #        · K 的 nope 部分 ≡ c_KV，不展开
+            #        · V ≡ c_KV（同一份；num_key_value_heads == 1）
+            #        · 只有 k_pe 那 64 维要 RoPE
+            #      所以 _compute_kv_to_cache 里只有
+            #        rmsnorm(576) + RoPE(最后 64 维) + 写 cache，矩阵乘一步都没有。
+            #      真正的 W_UK / W_UV "上投影"被【吸收】进 attention/输出投影，
+            #      不在模型层出现 —— 这是 MLA 的全部意义：cache 只存 576 维，
+            #      而 Q 每层都要展开（不缓存，展开无存储代价）。
+            #
+            # ── 先做 q 的 norm（q_norm + 可选量化），q_b 投影分三种走法 ──
             q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
             if _is_hip and not _is_hcu:
+                # gfx95 一类：把 q_b 投影、q norm、RoPE 交给 HIP 专用融合实现，
+                # 它内部自己决定要不要单独出 RoPE 结果（fuse_q_rope）
                 q, q_lora, fuse_q_rope = _hip.compute_q_b(
                     self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
                 )
             elif not overlap_layer_split_prefetch:
+                # 常规位置：这里就把 q_b 算完
                 q = self._compute_q_b(q_for_wqb, positions, q_out)
                 fuse_q_rope = False
+            # ★ overlap_layer_split_prefetch 为真时，q_b【故意不在这里算】：
+            #   留到本函数末尾"先发起 LS 预取，再算 q_b"，用它的时间盖住集合通信。
+
+            # ── 接着决定"KV 谁来写"，4 个子分支 ────────────────────────
             if unified:
                 # unified_kv prefill: keep bf16 kv; the backend writes
                 # the ring AFTER attention (2-source path).
+                # ↑ 双源 kernel 把本 chunk 当 extend 区读，环由 backend 在
+                #   attention 之后写，所以这里只产出 bf16 kv 并带出去
                 kv = self._compute_kv_bf16(x_linear, positions, qkv_a=qkv_a)
                 if use_cp:
                     # 2-source attention reads the whole logical chunk.
+                    # ↑ CP 下本 rank 只有局部行，而 kernel 要读"整个逻辑 chunk"，
+                    #   所以先物化成全局序
                     kv = cp_materialize_global_token_order(
                         kv.contiguous(),
                         forward_batch,
                         torch.cuda.current_stream(),
                     )
             elif use_cp and not self.is_dsv41:
+                # 非 V4.1 + CP：先 bf16 物化再 all-gather，然后 backend 写
                 kv = self._compute_kv_bf16(x_linear, positions, qkv_a=qkv_a)
                 kv = cp_materialize_global_token_order(
                     kv.contiguous(),
@@ -2263,21 +2571,101 @@ class MQALayer(MqaAttentionBase):
                 )
             elif use_cp:
                 # every rank writes the whole chunk's window KV with the fused fp32 store
+                # ↑ V4.1 + CP：不物化 bf16 中间态，直接走 fused fp32 store
+                #   （norm + RoPE + 写 SWA 缓冲一步完成），所以先把 kv 切出来：
+                # ★ 这两支是同一个公式的两面（fuse_wqa_wkv 开/关）：
+                #     kv = x_linear · W_akv^T        W_akv ∈ R^{576×d}
+                #   融合支：kv 是 [T, 1856] 输出的【后 576 列】切片
+                #   非融合：一次独立 GEMM 直接得 [T, 576]
+                #
+                #   四个维度对照：
+                #                     qkv_a[..., r:]        wkv(x_linear)
+                #     stride          (1856, 1) 非连续      (576, 1) 连续
+                #     是否视图        是（钉住整个 1856 缓冲） 否（独立内存）
+                #     GEMM 次数       已含在融合的那 1 次里    另算 1 次
+                #     额外拷贝         需要（见下面 contiguous） 不需要
+                #
+                #   ★ 因此紧跟的 kv.contiguous() 在两支里效果不同：
+                #       融合支 → 真的拷贝 T×576×2B（T=8192 时 ≈ 9 MB/层）
+                #       非融合 → **no-op**（contiguous() 对已连续张量直接返回自身）
+                #     换言之，那行 contiguous 是为融合支写的，wkv 支上纯属多余
+                #     （只多一次 dispatch，微秒级，无害）。
+                #
+                #   ★ 为什么这里不能复用 _compute_kv_bf16：
+                #     那个函数会顺手做 norm + RoPE（用【本地】positions），
+                #     而本支要求 gather 之后再用【全局】positions 做，
+                #     所以这里必须先拿到"裸"的 kv。
+                #
+                #   ★ 用 x_linear 而不是 x：与 wq_a/wqkv_a 保持一致，
+                #     保证融合/非融合两支吃同一个（可能已量化的）输入。
                 if qkv_a is not None:
                     kv = qkv_a[..., self.q_lora_rank :]
                 else:
                     kv, _ = self.wkv(x_linear)
+                # CP 下每个 rank 都只算局部行，但【每个 rank 都要写整段窗口 KV】
+                # （各自维护一份完整副本）→ 先 all-gather 回全局序
                 kv = cp_materialize_global_token_order(
                     kv.contiguous(),
                     forward_batch,
                     torch.cuda.current_stream(),
                 )
+                # ── 位置也要用【全局】的：有了全序列才能算正确的 RoPE 相位 ──
+                #   RoPE 是 q·e^{iθ·pos}，pos 错了相位就错；这里要处理的是
+                #   【全局行序】的 kv，所以必须配全局位置。
+                #
+                #   两个来源，优先 tail：
+                #     tail.pos_global       尾段模式下"每请求最后 128 行"的绝对位置，
+                #                           已按尾段行序排好（与 kv 的行序一致）
+                #     forward_batch.positions 普通模式；但它的行数是【整批】的，
+                #                           而 kv 可能少几行（尾部 padding 被 gather 掉）
+                #                           → 用 [: kv.shape[0]] 截齐
+                #   ★ 尾段时为什么不能用 forward_batch.positions：
+                #     尾段的行是"每请求最后 t 行"，行序与整批布局不同，
+                #     直接切前 N 行会拿到别的请求的位置。
                 tail = attn_backend.forward_metadata.late_layer_tail
                 global_positions = (
                     tail.pos_global
                     if tail is not None
                     else forward_batch.positions[: kv.shape[0]]
                 )
+                # ── 核心：一个 kernel 完成「norm + RoPE + 写 SWA 环」──────────
+                #   写入内容（MLA 惯例：cache 存的是【已 norm、已 RoPE】的形态）：
+                #     kv[0:512]  ← RMSNorm_{γ}(kv)[0:512]           ← c_KV，K-nope 与 V 共用
+                #     kv[512:576]← RoPE(RMSNorm_{γ}(kv)[512:576])   ← k_pe，只有这 64 维转
+                #   所以 attention 读 cache 时不需要再做 norm/RoPE。
+                #
+                #   参数逐个：
+                #     layer_id   全局层号；池内部会再映射成 _swa_local_layer_id
+                #                （PP / LayerSplit 分片后的本地层号）
+                #     swa_loc    目标槽位，来自 get_swa_out_cache_loc。
+                #                ★ 它才是"global kv 落到哪"的答案：
+                #                  长度 = kv 行数，第 i 项 = 第 i 行该写进哪个槽，
+                #                  槽位属于【SWA 池】（不是 full 池）。
+                #                  行↔槽必须 1:1 对齐 —— 这正是"先 gather 成
+                #                  全局序"的原因：gather 前第 i 行的 token
+                #                  与 swa_loc[i] 指的 token 不是同一个。
+                #                三分支：
+                #                  ① request_window 模式 → 环形缓冲的 write_loc
+                #                     （请求私有 ring 行号，不属 full 池，不翻译）
+                #                  ② 尾段 → late_layer_tail.swa_out_cache_loc
+                #                     （只覆盖尾行，长度与整批 out_cache_loc 不同）
+                #                  ③ 普通 → core.swa_out_cache_loc（本 forward 预先
+                #                     翻译并缓存）或现场 translate_loc_from_full_to_swa
+                #     kv_weight  kv_norm 的 γ（.data 避开 autograd 记账）
+                #     eps        RMSNorm 的 ε
+                #     freqs_cis  RoPE 的 cos/sin 表（按位置索引）
+                #     positions  ← 上面算的【全局】位置
+                #
+                #   三种实现由池格式决定（set_swa_key_buffer_radix_fused_norm_rope）：
+                #     uniform_fp8        → fused_k_norm_rope_uniform_fp8
+                #     HCU bf16 attn KV   → fused_norm_rope_inplace_triton + set_key_buffer_fused
+                #                          （再 e4m3 cast，per-tensor scale 1.0）
+                #     其他（FlashMLA）    → fused_k_norm_rope_flashmla（还能顺带做 Q 的 RoPE）
+                #
+                #   ★ LayerSplit 特例：池子类里第一句就是
+                #       if not self._owns_swa_layer_id(layer_id): return
+                #     即【非 owner 的 rank 根本不做这一步】——注意 all-gather 仍然
+                #     是全员参与（集合通信），只是它拿到的结果被丢弃。
                 get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
                     layer_id=self.layer_id,
                     swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
@@ -2287,8 +2675,41 @@ class MQALayer(MqaAttentionBase):
                     freqs_cis=self.freqs_cis,
                     positions=global_positions,
                 )
+                # ── 交权：kv=None 表示"KV 已写完"
+                #   调用方据此置 save_kv_cache=False，backend 跳过自己的 store_cache；
+                #   attention 里则用 q 当 attn_k 占位（满足 k is v 断言，不会被读）。
+                #
+                # ★★★ 为什么这里只写 SWA KV？ ★★★
+                #   因为模型的 KV 由【三份独立缓存】组成，各有各的生产者：
+                #
+                #     ① SWA / 窗口 KV（逐 token，576 维 = c_KV 512 + k_pe 64）
+                #          ← 【就是这里写的】。wkv 产出的正是逐 token 的那 576 维，
+                #            也正好是 SWA 注意力要读的东西。
+                #            K-nope 与 V 共用 c_KV（num_key_value_heads == 1），
+                #            所以一个 buffer 同时装 K 和 V（forward 里那句 k is v）。
+                #
+                #     ② 压缩 KV（C1/C2，池化到 seq/ratio 行）
+                #          ← 由 compressor 写，见块 3 的 forward_low_ratio_sources；
+                #            它吃的是 x（隐藏态）自己再做投影，不吃这里的 kv；
+                #            而且只有 kv_source 层（2/8/14/20）写，其余层共享。
+                #
+                #     ③ index-K（检索键，fp4/bf16 打分用）
+                #          ← 由 indexer 写，同样吃 x / q_lora，不吃这里的 kv；
+                #            只有 index_source 层（2/8/14/20/24/28/32/36）建模块。
+                #
+                #   一句话：这里写的是"未压缩的逐 token 表示"，
+                #   压缩表示与检索键都是【另外的池、另外的 kernel、另外的层】。
+                #   如果这里把压缩 KV 也写了，会与 compressor 重复，
+                #   且行数/布局都对不上（压缩域是 seq/ratio 行）。
+                #
+                #   注意：ratio 0 的层（L0/L1）也【只】需要这份 SWA KV ——
+                #   它们没有 compressor/indexer，这也解释了为什么本支对
+                #   compress_ratio 不做任何区分。
                 kv = None
             else:
+                # 最普通的一支（单卡 / 非 CP / 非 unified）：
+                # norm + RoPE + 就地写 KV 全在池的 store 里完成，
+                # 若 q_b 已顺带算过 RoPE（fuse_q_rope）就把 q 传进去复用
                 self._compute_kv_to_cache(
                     x_linear,
                     positions,
@@ -2301,9 +2722,21 @@ class MQALayer(MqaAttentionBase):
 
         del qkv_a
 
+        # 【块 3】V4.1 的 C1/C2 source 层：压缩器与 indexer 在注意力之前跑（块 B）。
+        #   两者共用入口 forward_low_ratio_sources，内部再按是否 CP 分流：
+        #     · 压缩器：CP 下先 all-gather 成全序列再压缩，每 rank 各写一份完整状态
+        #       （这是当前实现的取法，不是正确性要求：project 逐 token 线性，也可
+        #         先本地投影再把未池化的 (kv, score) gather 成全序列 —— 但池化必须
+        #         在 gather 之后，详见 backend 的 _forward_low_ratio_sources_cp）
+        #     · indexer：只对本地 query 行打分，随 CP 摊薄
+        #   图捕获且 backend 支持低压缩比图时走 BCG 版本。
+        # 条件= ratio 是 1/2【且】本层至少有一个模块：
+        #   Full 层两者都有；Reindex 层只有 indexer；Reuse 层两个都没有 → 整段跳过
         if self.compress_ratio in (1, 2) and (
             self.compressor is not None or self.indexer is not None
         ):
+            # BCG 分支的取舍：图内已有 low_ratio_prefill_graph 时，
+            # 说明这条链已经录进图里，不能再调 eager 版（否则图里图外两套顺序）
             if (
                 forward_batch.forward_mode.is_extend()
                 and is_in_breakable_cuda_graph()
@@ -2311,6 +2744,10 @@ class MQALayer(MqaAttentionBase):
             ):
                 bcg_deepseek_v4_low_ratio_sources(self, x, q_lora, positions)
             else:
+                # 统一入口：内部按是否 CP 分流
+                #   压缩器 → CP 下先 all-gather 成全序列再压缩，每 rank 各写一份
+                #            （当前实现；可改为 gather 未池化的 (kv, score)，见 backend）
+                #   indexer → 只给本 rank 的 query 行打分（CP 下随行数摊薄）
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
                     x=x,
@@ -2318,6 +2755,8 @@ class MQALayer(MqaAttentionBase):
                     positions=positions,
                     forward_batch=forward_batch,
                 )
+        # 【块 3'】非 C1/C2 层（V4 Pro 的 C4/C128，或 ratio 0）：
+        #   indexer 与 core compressor 分别调用；NPU 的 CP 需要额外的全元数据上下文。
         else:
             use_npu_cp_full_metadata = use_cp and _is_npu
             if self.indexer is not None:
@@ -2363,11 +2802,84 @@ class MQALayer(MqaAttentionBase):
         if overlap_layer_split_prefetch:
             # Keep collective order unchanged. KV and indexer sources are ready;
             # Q projection only reads q_lora and can overlap the side-stream fetch.
+            #
+            # ★ LayerSplit 的"发起"点。放在这里而不是 attention 之前，是为了
+            #   让 旁路流上的取数 与 主流上的 Q 投影 重叠。
+            #   集合通信顺序必须所有 rank 一致：两个 prefetch 的次序不能变。
+            #
+            #   prefetch_swa_layer     → 借"本层 SWA"（owner = 拥有该层的 rank）
+            #   prefetch_low_ratio_extra_layer → 借"C1/C2 压缩 KV"
+            #                          （owner = 拥有 source 层的 rank，晚层共享 L20）
+            #
+            #   两者内部都会先算页集合并集（第 1 轮），再拷贝广播（第 2 轮）；
+            #   静态选页只影响第 1 轮里"如何取出页号"这一步。
+            # ── pool 的实际类型（这个分支里是确定的）──────────────────────
+            #   get_token_to_kv_pool() → get_attn_backend().token_to_kv_pool
+            #   构造处（kv_cache_configurator.py:1737/1750）：
+            #     pool_cls = DeepSeekV4TokenToKVPool
+            #     if parallel.enable_cp_cache_layer_split and not is_draft_worker:
+            #         pool_cls = CpCacheLayerSplitDeepSeekV4TokenToKVPool   ← LS
+            #   ★ 能进本分支，说明 layer_split_prefill 为真，而它要求
+            #       is_cp_cache_layer_split_deepseek_v4_pool(pool)
+            #       = isinstance(pool, CpCacheLayerSplitDeepSeekV4TokenToKVPool)
+            #     所以【这里 pool 必然是 LS 子类】，不可能是基类。
+            #     （基类只在"没开 LS"或"DSpark draft worker"时出现，
+            #      而 is_draft_worker 侧根本不会有 LS 的预取）
+            #
+            #   LS 子类 ≈ 基类 + 两个改写的维度：
+            #     · 只为 owned 的连续层分配 buffer（约 1/stage 层数）
+            #     · 读非 owned 层时把 staging 当"伪 buffer"（get_*_buffer 内部重映射）
+            #   内部子池两者同构：
+            #     pool.swa_kv_pool      : DeepSeekV4SingleKVPool
+            #                             （若池是 uniform fp8 → DeepSeekV4UniformFP8KVPool）
+            #     pool.kv_pools[ratio]  : dict[int, Optional[DeepSeekV4SingleKVPool]]
+            #                             V4.1 只有 {1, 2} 两个家族
+            #     indexer 的 K          : 单独 buffer，按 rank 复制（不参与层分片）
             pool = get_token_to_kv_pool()
+            # 【先发起】两个预取：调用次序固定（先 swa 后 extra），
+            #   且所有 rank 同序 —— 它们是集合通信，不能有人跳过
+            #
+            # ==============================================================
+            # ① maybe_prefetch_cp_kv_swa（helpers :41）
+            #      借「本层 SWA 窗口 KV」→ pool.prefetch_swa_layer(...)
+            #      · 读集合（哪些页）：core.swa_page_indices
+            #      · 读 token 数（静态选页要用它算上界）三选一：
+            #          a. 有 sparse_prefill_cache → cache.swa_token_ids（精确行号）
+            #          b. 无 cache + 尾段 → Σ tail.extend_seq_lens_cpu
+            #             （replay 的 floor 已排除每请求 tail 之前的 SWA 历史）
+            #          c. 无 cache 且非尾段 → Σ min(seq, extend + window - 1)
+            #             （多算 extend 之前那 SWA_WINDOW-1 个历史 token；
+            #               首个 sparse attention 建 cache 之前只能这么保守估）
+            #      · 两轮：active_pages_for_indices（选页并集）→ _compact_broadcast_for_read
+            #
+            # ② maybe_prefetch_cp_kv_extra（helpers :80）
+            #      借「C1/C2 压缩 KV」→ pool.prefetch_low_ratio_extra_layer(...)
+            #      · 只对 compression_ratios[layer] ∈ {1,2}；ratio 0 层直接跳过
+            #      · 读集合：core.sparse_page_indices(ratio)（indexer 选中的块）
+            #      · 读 token 数：
+            #          a. 有 cache → cache.ensure_compressed(ratio, ...).flat_token_ids
+            #             ★ 注释原话：workspace 会先把【所有】压缩位置反量化再 TopK 选行，
+            #               所以只广播 TopK 页是不安全的 → 必须按完整压缩域取行
+            #          b. 无 cache + 尾段 → Σ ceil(seq_len / ratio)
+            #             （尾段 query 可能选中任一整段历史里的键，只能按上界取并集）
+            #      · cache_full_read：ratio==1 且开 SGLANG_OPT_FLASHMLA_SPARSE_PREFILL
+            #        且 min(extend) ≥ cp_size 时为真 —— 此时每个 rank 都会先建
+            #        full-history gather，所以要整段读（tail 元数据之后可能丢 cache，
+            #        但 KV 数据不丢）
+            #
+            # 两者内部都是同一套两轮协议；C2 的静态选页只影响"第 1 轮怎么取页号"。
+            # ==============================================================
             maybe_prefetch_cp_kv_swa(pool, self.layer_id, forward_batch)
             maybe_prefetch_cp_kv_extra(pool, self.layer_id, forward_batch)
+            # 【再算 q_b】这就是被挪过来的那段计算，用来盖住上面两轮的通信时间。
+            #   注意它和上面非 overlap 分支里那句是同一个调用，只是位置不同：
+            #   这里晚了，但正是这个"晚"腾出了重叠窗口。
             q = self._compute_q_b(q_for_wqb, positions, q_out)
 
+        # ── 返回 (q, kv)，kv 是"谁还没写 KV"的语义开关：
+        #     kv 非 None → 本函数没写（或只写了半套），attention backend 负责写
+        #                  调用方据此置 save_kv_cache=True，并把 kv 当 attn_k
+        #     kv is None → 环已经写完，backend 跳过自己的 store_cache
         return q, kv
 
     def forward(
@@ -2378,10 +2890,32 @@ class MQALayer(MqaAttentionBase):
         x_quant: Optional[torch.Tensor] = None,
         defer_all_reduce: bool = False,
     ) -> Union[torch.Tensor, mhc.AttnOutput]:
+        # ==================================================================
+        # MQALayer.forward —— 单层注意力（V4.1 Flash 的注意力 + KV 读写）
+        #
+        # 阶段（按执行顺序）：
+        #   ① _forward_prepare：QKV 投影 / RoPE / 写 KV
+        #         · ratio 1/2 的 source 层在这里跑压缩器（写 C1/C2）
+        #         · LayerSplit 的"预取"也在这里发起（overlap 模式下）
+        #   ② [仅 LayerSplit] 等预取完成，或确认本层 owned 直接读本地
+        #   ③ attention：从 KV 池读 K/V 并计算
+        #   ④ 输出投影 + all-reduce
+        #
+        # LayerSplit 介入点只有两处：① 末尾的 prefetch、② 的 wait。
+        # 其余代码对 LS 完全透明 —— 因为池的 get_*_buffer 会在内部把
+        # "非 owned 层"翻译成 staging buffer。
+        #
+        # DSpark 介入点：输出会额外产出 draft 需要的 hidden（见模型层捕获）。
+        # ==================================================================
+        # 【块 0】本层是否走 LayerSplit 路径：池是 LS 池 且 当前是 CP extend。
+        #   为真 → 后面会出现"发起取数 / 等待取数"，非 owned 层的 K buffer 来自 staging。
+        #   本判定只在本函数内使用，其它地方（模型层/调度层）都感知不到 LS。
         layer_split_prefill = (
             is_cp_cache_layer_split_deepseek_v4_pool(get_token_to_kv_pool())
             and forward_batch.forward_mode.is_context_parallel_extend()
         )
+        # 【块 1】空批早退。LS 是例外：CP extend 下即使本 rank 一个 token 都没有，
+        #   也必须继续走集合通信，否则 all-reduce / broadcast 的调用序会与其他 rank 错位。
         if (
             not get_attn_tp_context().input_scattered
             and x.shape[0] == 0
@@ -2396,6 +2930,32 @@ class MQALayer(MqaAttentionBase):
                 (DeepseekV4AttnBackend, DeepseekV4HipRadixBackend),
             )
 
+        # 【块 2】prepare 路径三选一（互斥）：
+        #   · enable_multi_stream    ：通用多流（写 KV 融进 K kernel，无 bf16 中间态）
+        #   · low_ratio_multi_stream ：C1/C2 层在支持多流的架构上的专门路径
+        #   · 否则                    ：_forward_prepare（最通用，唯一带 LS 预取钩子的一条）
+        #   两条多流路径都不带 unified_kv 分支，也不会发起 LS 预取。
+        #
+        # ★ HCU 上 V4.1 Flash 的【所有层】都落第三条，逐条对：
+        #     enable_multi_stream
+        #       · env / alt_streams        ✓（HCU 也有 5 条 alt_stream，见 use_stream_pool）
+        #       · get_is_capture_mode()    ✓ 仅捕获/重放期（这条决定了多流是"图内"优化）
+        #       · not is_cp_active(fb)     ✓（HCU 的 enable_cp_v2() 为 False → 该函数恒 False）
+        #       · self.compress_ratio not in (1,2)
+        #            → 只放行 ratio 0/4/128；V4.1 Flash 是 0/1/2
+        #       · not (_is_hip and self.compressor is None)
+        #            → HIP 上要求本层有 compressor；ratio 0 的纯 SWA 层没有 → 被排除
+        #          两条一起把 ratio 0 和 ratio 1/2 全挡住
+        #     low_ratio_multi_stream
+        #       · (_is_cuda and is_blackwell) or _is_gfx95_supported
+        #            → HCU 两者都不是 → 直接 False
+        #   ⇒ 只有 _forward_prepare 可选，而它恰好是唯一带 LS 预取钩子的那条。
+        #     也就是说：HCU 要 LayerSplit（省 KV 显存），就不能要这条多流重叠——
+        #     当前实现里两者互斥，这是设计取舍而不是遗漏。
+        #
+        # ★ 反过来看：即使在 CUDA/gfx95 上，多流也只在
+        #   get_is_capture_mode() 为真时启用（捕获期建立、重放期复用），
+        #   所以 eager prefill 走的还是 _forward_prepare。
         enable_multi_stream = (
             envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             and self.alt_streams is not None
@@ -2415,6 +2975,26 @@ class MQALayer(MqaAttentionBase):
             and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
         )
 
+        # C1/C2（ratio 1/2）层的多流 prepare：把压缩器写 KV 与注意力计算重叠。
+        # 三道门，逐条看为什么：
+        #   ① 架构：(_is_cuda and is_blackwell) or is_gfx95_supported
+        #        —— 这条路径依赖这两个架构上的专用 kernel（写 KV 融进 K kernel /
+        #           旁路流上的压缩器）。HCU 是 HIP 的 gfx936/938/928，两个都不是
+        #           ⇒ 第一项就 False，整支短路。
+        #   ② 模式：只放行 decode / target_verify
+        #        —— prefill 走另一套 packed 路径（块 3 的 unified_fp8_prefill，
+        #           它还额外要求 not enable_multi_stream）；而且 prefill 的写 KV 量大、
+        #           Q 也长，重叠的收益与实现方式都不同。
+        #   ③ verify 分支额外查 GEMM 后端（注释：Other MXFP8 backends may share
+        #      mutable GEMM workspace）
+        #        —— 多流意味着两条流【并发】跑 GEMM；若后端复用同一块可变 workspace
+        #           就会互相踩。只有 FLASHINFER_CUTEDSL（以及 gfx95 的原生实现）
+        #           能保证可重入。
+        #        —— 为什么这条只在 verify 里查：decode 每请求 1 行，走的是 decode
+        #           GEMM，不共享 workspace；verify 有 k+1 行，走 dense MXFP8 GEMM，
+        #           才可能撞。
+        #   ⇒ HCU 上 ①③ 都不满足（非 gfx95、mxfp8 后端也不是 CUTEDSL），
+        #     所以 38 个 ratio 1/2 层同样落回 _forward_prepare。
         low_ratio_multi_stream = (
             ((_is_cuda and get_platform().is_blackwell) or _is_gfx95_supported)
             and self.compress_ratio in (1, 2)
@@ -2437,6 +3017,54 @@ class MQALayer(MqaAttentionBase):
             is_unified_kv_triton,
         )
 
+        # 【块 3】unified_kv 的三种形态（同一池布局、不同读写 ABI）：
+        #   unified_fp8_decode  ：decode/idle 或 verify，读环上的 fp8 行
+        #   unified_fp8_prefill ：prefill，读本 chunk 的 packed Q/K
+        #   非 unified          ：常规 bf16 路径（HCU 生产形态走这条）
+        #     ↑ 这里说的是【KV 池形态】，不是"走块 1 还是块 2"：
+        #       HCU 是非 unified，但"非 unified"不等于"走融合"——块 1 还要看
+        #       use_fused_qk_norm_rope（HCU 恒 False）和 layer_split_cp。
+        #
+        # ==================================================================
+        # unified_kv 是什么、为什么要它
+        # ==================================================================
+        #   它是一个【平坦 KV 池】：一个行号就是槽位，attention kernel 用 paged
+        #   indices 直接寻址，不在每 forward 拼中间张量。
+        #   池内两段（runtime.py，page_size=1、row-major）：
+        #       rows [0, swa_pages)        SWA 环（state_slot*win + pos%win）
+        #       rows [swa_pages, ...)      压缩 K（swa_pages + page_index）
+        #
+        #   它替代的东西叫 kv_flat_sa —— 原先每 forward 要把"本批要读的 KV"
+        #   物化成一个 packed 张量，而它的形状取决于运行期值
+        #   （n_committed_per_seq，每个 forward 都可能变）→ **阻塞 CUDA Graph
+        #   捕获**（paged_decode.py 的 docstring 原文：replaces the per-fwd
+        #   kv_flat_sa materialization ... blocks CG capture）。
+        #   改成"池 + paged 索引"后：形状恒定、可捕获，且省一次物化拷贝。
+        #
+        #   三种读写 ABI 对应三个 kernel：
+        #     decode/idle/verify → paged_decode：单源（环上的 fp8 行）
+        #     prefill            → paged_prefill：双源 —— paged 历史（unified_kv）
+        #                           + 本 chunk 的 flat kv。所以下面
+        #                           unified_fp8_prefill 才要求"本 chunk 的 K 也在
+        #                           池的布局里"，且与多流互斥（多流没有 unified 分支）
+        #     非 unified         → 常规 bf16：k_rope/k_nope 分开、每 forward 物化
+        #
+        #   fp8 变体为什么限 gfx95（env_gate.py）：
+        #     双池 fp8 是 OCP e4m3 + E8M0 tile scale，只在 MX 原生的架构上有意义；
+        #     gfx94x 上 sglang 的 fp8_dtype 是 e4m3fnuz（最大值 224 而非 448），
+        #     writer 写进去的值会被池自己的 dtype 读错 → 直接回退 bf16 并告警。
+        #     行布局：DSV4_FP8_NOPE_ROW_BYTES = 512（448 latent + 14 B 的 7 个
+        #     tile scale（asm reader 每个读两遍）+ 50 B 没人碰）。
+        #
+        #   ★ HCU 判定（两层门，都看 env）：
+        #       is_unified_kv_triton() = is_hip() and
+        #                                SGLANG_HACK_FLASHMLA_BACKEND == "unified_kv_triton"
+        #         该 env 默认 "auto" → False。注意 HCU 本身 is_hip() 为真，
+        #         所以【手动设成 unified_kv_triton 会把 bf16 版打开】。
+        #       is_unified_kv_fp8() = 上者 and SGLANG_DSV4_UNIFIED_KV_FP8（默认 False）
+        #                            and is_gfx95_supported()
+        #         → HCU 恒 False，且会打一条 warning 后回退。
+        #     默认部署（auto）下走"非 unified 的常规 bf16 路径"。
         unified = is_unified_kv_triton()
         unified_fp8_verify = (
             unified
@@ -2475,37 +3103,78 @@ class MQALayer(MqaAttentionBase):
                 "SGLANG_DSV4_UNIFIED_KV_FP8=0."
             )
 
+        # 【块 4】为 Q 分配输出缓冲，三种布局：
+        #   · V4.1 + uniform_fp8 + 头数在支持集合内 → 直接按 fp8 分配，省一次转换
+        #   · unified_kv（decode/prefill）          → 按池的 row stride 分配
+        #   · 其他                                  → 可能按 kernel 头数 padding，
+        #       被 padding 的头必须清零，否则脏数据会被注意力 kernel 读进去。
+        # ── 四个"出口"变量，先给默认值 ────────────────────────────────
+        #   tp_slice   默认 slice(None)：不切头（分支 1/2 都不需要切）
+        #   q_padded   只在"必须按 kernel 头数补头"时才非 None
+        #   q_out      真正喂给 attention 的 Q
+        #   q_rope     只有 unified 双池路径才有独立的 rope-Q
         tp_slice, q_padded, q_out, q_rope = slice(None), None, None, None
+        # K 的输出缓冲：只有 unified 的双源 kernel 会自己算/写 K；
+        # 常规路径下 K 由 attn_backend 写（块 6 返回的 kv 非 None 那种情形）
         k_nope, k_rope = None, None
+
+        # ── 分支 1：V4.1 + 池是统一 fp8 + 头数在特化集合内 → Q 直接产出 fp8 ──
+        #   四个条件各挡一种"不能直接按 fp8 分配"的情形：
+        #     is_dsv41              只有 V4.1 的 kernel 支持 fp8 的 Q
+        #     not q_head_norm       有 q_head_norm 时要先 norm 再量化，不能直接写 fp8
+        #     pool.uniform_fp8      池本身是 uniform fp8（KV 全是 fp8），Q 才配套
+        #     n_local_heads ∈ {8,16,32,64,128}
+        #                           这些是 kernel 的精确特化头数，其他头数会走 padding
+        #   收益：省一次 bf16→fp8 转换（Q 直接落成 fp8，不留 bf16 中间态）
         if (
             self.is_dsv41
             and not self.q_head_norm
             and get_token_to_kv_pool().uniform_fp8
             and self.n_local_heads in (8, 16, 32, 64, 128)
         ):
-            kernel_num_heads = self.n_local_heads
+            kernel_num_heads = self.n_local_heads          # 不做 padding
             q_out = torch.empty(
                 (x.shape[0], self.n_local_heads, self.head_dim),
-                dtype=torch.float8_e4m3fn,
+                dtype=torch.float8_e4m3fn,                 # ← 注意是 e4m3fn
                 device=x.device,
             )
+        # ── 分支 2：unified_kv（decode 单源 / prefill 双源）──────────────
+        #   Q 的形状与 dtype 必须【从池上取】，不能自己定。注释原话：
+        #     the kernel reads Q with the kv row stride, so the two must not drift
+        #   —— 那条 kernel 把 Q 当"与 KV 行同构"的张量来读，宽度/dtype 一漂移就读错。
         elif unified_fp8_decode or unified_fp8_prefill:
             # width and dtype come off the pools themselves; the kernel reads Q
             # with the kv row stride, so the two must not drift
             kv_pool = get_token_to_kv_pool()
+            # 双池的两半：latent 段（nope）与 rope 段分别取。
+            #   注意上面那句注释的意思：Q 的"每行宽度"和"dtype"都由池决定 ——
+            #   fp8 池的 nope 行是 512 B（448 latent + 14 scale + 50 pad），
+            #   kernel 按这个 stride 读 Q，自己另算一套就会错位。
             nope_pool = kv_pool.get_unified_kv(self.layer_id)
             rope_pool = kv_pool.get_unified_kv_rope(self.layer_id)
+            # new_empty 继承池的 dtype/device，宽度取池的行宽：
             q_out = nope_pool.new_empty(
                 (x.shape[0], self.n_local_heads, nope_pool.shape[-1])
             )
+            # rope 必须单独一份：two-pool 布局就是把它拆出去，
+            # 好处是 fp8 只作用在 latent 段、rope 保持高精度
             q_rope = rope_pool.new_empty(
                 (x.shape[0], self.n_local_heads, rope_pool.shape[-1])
             )
+            # prefill 的 2-source kernel 还要处理"本 chunk 的 K"（另一源是 paged 历史），
+            # 所以 K 的缓冲由这里出；decode 单源只读历史，不需要 K
             if unified_fp8_prefill or unified_fp8_verify:
                 k_nope = nope_pool.new_empty((x.shape[0], nope_pool.shape[-1]))
                 k_rope = rope_pool.new_empty((x.shape[0], rope_pool.shape[-1]))
+            # unified 路径不做 padding：kernel 的头数就是真实头数
             kernel_num_heads = self.n_local_heads
         else:
+            # ── 分支 3：常规路径（HCU 生产形态走这条）────────────────────
+            # 头数两种来源：
+            #   · HIP 且非 unified 且 _hip.skip_head_pad(self) 为真
+            #       该平台有"精确头数特化"的 kernel → 用真头数，完全不补头
+            #   · 否则 self._kernel_num_heads(x.shape[0])
+            #       按 backend 对该 batch 的要求取一个"支持的头数"（通常 ≥ 真头数）
             kernel_num_heads = (
                 self.n_local_heads
                 if _is_hip and not unified and _hip.skip_head_pad(self)
@@ -2514,9 +3183,16 @@ class MQALayer(MqaAttentionBase):
             if kernel_num_heads != self.n_local_heads:
                 # Backends without an exact-head specialization retain the existing
                 # padded shape. attn_sink is sliced to this rank and padded to match.
+                # 走到这里 = 必须补头。补出来的头要不要清零，看"kernel 会不会读它们"。
                 if self.is_dsv41:
                     # V4.1 kernels read all padded heads, so the padding must be
                     # zero. The buffer is reused per layer; no consumer may keep it.
+                    # ↑ 三件事：
+                    #   ① V4.1 的 kernel 会读【全部】头（含 padding 位）→ 必须全零，
+                    #      否则脏数据/NaN 直接进注意力
+                    #   ② 这块缓冲【逐层复用】（挂在 attn_backend.forward_metadata 上），
+                    #      于是省掉每 forward 一次 memset
+                    #   ③ 也正因为复用，下游不能长期持有它 —— 下一层会覆盖同一块内存
                     want = (x.shape[0], kernel_num_heads, self.head_dim)
                     meta = getattr(attn_backend, "forward_metadata", None)
                     q_padded = getattr(meta, "q_pad_buffer", None)
@@ -2525,23 +3201,83 @@ class MQALayer(MqaAttentionBase):
                         or tuple(q_padded.shape) != want
                         or q_padded.dtype != x.dtype
                     ):
+                        # 形状/类型不符才重建；new_zeros 天然带清零
                         q_padded = x.new_zeros(*want)
                         if meta is not None:
                             try:
-                                meta.q_pad_buffer = q_padded
+                                meta.q_pad_buffer = q_padded      # 挂上去供下一层复用
                             except (AttributeError, TypeError):
-                                pass
+                                pass      # 元数据不可写（如 frozen struct）→ 放弃复用，只损失性能
                 elif _is_gfx942_supported or _is_hcu:
                     # Uninitialized padded TP heads inject NaN into attention on gfx942
                     # (fnuz), so zero-init there; other archs tolerate new_empty and skip
                     # the per-forward memset.
+                    # ↑ gfx942 与 HCU 都是 fnuz 语义：未初始化内存更容易被解释成 NaN，
+                    #   所以这两个平台必须清零。
                     q_padded = x.new_zeros(x.shape[0], kernel_num_heads, self.head_dim)
                 else:
+                    # 其他架构的 kernel 只读前 n_local_heads 个真实头，
+                    # padding 头脏了也无所谓 → new_empty，省掉 memset
                     q_padded = x.new_empty(x.shape[0], kernel_num_heads, self.head_dim)
+                # 给下游一个"只含真实头"的视图：写 Q 时写的是 q_padded 的前
+                # n_local_heads 列，padding 列保持刚清零的状态
                 tp_slice = slice(0, self.n_local_heads)
                 q_out = q_padded[:, tp_slice, :]
+        # attn_sink 也要按 kernel_num_heads 对齐（本 rank 的 sink 头切出来、多出来的补 0）
+        # —— 与上面"padding 头必须清零"是同一件事的两面：sink 是 logits 的偏置，
+        #    头数不一致就会加到错的头上。
         attn_sink = self._local_attn_sink(kernel_num_heads)
 
+        # 【块 5】LS 预取能否与 Q 投影重叠（仅 HCU + V4.1 + CP 生效 + C1/C2 层 + 非图捕获）：
+        #   为真 → 预取在 _forward_prepare 内部就发起，主流继续算 Q（真正的重叠）
+        #   为假 → 预取推迟到块 8 之前，紧接着就要等待，等于串行
+        #
+        # ==================================================================
+        # 引入 patch：PR #549「Dsv4.1 prefill」，commit 9c15817821，
+        #             其中第 2 个提交 43a481e66e 就是本项
+        #   PR 动机原文：\"LayerSplit 虽然使用独立广播流，但 Q 投影顺序及主流上的
+        #                Extra 页选择通信仍限制计算与通信重叠。\"
+        #   改动要点：
+        #     · 把目标路径的 Q-B 投影【延后】到 KV 预取提交之后，腾出计算窗口
+        #     · 把静态 Extra 页选择 + AllReduce + owner 拷贝 + 广播 + remap
+        #       整链放到已有的旁路 stream
+        #     · 新增 slot 状态参数，避免重复进入广播 slot
+        #     · 保留 consumer 等待与 staging 生命周期管理，维持 collective 顺序
+        #     · 保留动态选页 / CUDA capture 等原路径
+        #   实测（32K，顺序 A/B 小样本）：主 step −1.40%、请求中位耗时 −1.25%，
+        #     \"每步与重计算重叠的 SWA 广播数\" 0/40 → 38/40。
+        #     38 = ratio 1/2 的层数；L0/L1（ratio 0）不在内，仍走块 8 串行。
+        #
+        # ==================================================================
+        # 三处代码配合，缺一处就不成立
+        # ==================================================================
+        #   ① _forward_prepare 里：非 overlap 才在常规位置算 Q
+        #        （:2270 `elif not overlap_layer_split_prefetch: q = _compute_q_b(...)`）
+        #   ② _forward_prepare 末尾：overlap 时先发起两个 prefetch，再算 Q
+        #        （:2402 先 maybe_prefetch_cp_kv_swa / _extra，然后 _compute_q_b）
+        #        ★ 顺序必须"先 swa 后 extra"，且所有 rank 同序 —— 集合通信
+        #   ③ 块 8：非 overlap 才在这里补发起，然后无条件 wait
+        #        （:2865 `if not overlap_layer_split_prefetch: maybe_prefetch_*`）
+        #        ★ 非 owned 层若没先 prefetch 过，池会直接抛异常
+        #          （_raise_for_missing_non_owned_prefetch）—— 这不是可选优化
+        #
+        # 八个条件逐个看：
+        #   _is_hcu                 这条路径依赖 HCU 的池/广播实现
+        #                           （pynccl + staging + 旁路流槽位），且只有 HCU 有 LS
+        #   self.is_dsv41           只有 V4.1 的 prepare 结构能安全地把 Q 投影延后
+        #                           （V4 Pro 的 q/kv 依赖顺序不同）
+        #   layer_split_prefill     池是 LS 池 + 本批是 CP extend，否则没有预取可发起
+        #   compress_ratio in (1,2) 这两类层才有 C1/C2 的 extra KV 要借；
+        #                           ratio 0 层被排除，故 38/40 而非 40/40
+        #   self.dsa_enable_prefill_cp   静态开关（构造期定）
+        #   dsa_use_prefill_cp(fb)       本批是否真的走 prefill CP（运行时）
+        #   not unified             unified 路径在 attention 之后才写 ring，
+        #                           且 unified_fp8_prefill 本身要求非多流 → 与 LS 互斥
+        #   not is_in_breakable_cuda_graph()
+        #                           BCG 内执行顺序固定、旁路流槽位管理受限，不能这样重排
+        #
+        # 与静态选页（nonzero_static）的关系：Extra 异步链复用 SGLANG_HCU_OPT_LAYERSPLIT_STATIC_PAGES，
+        #   但把它设成 0 只会关掉静态 nonzero，【不会撤销 Q 投影重排】——两者可独立开关。
         overlap_layer_split_prefetch = (
             _is_hcu
             and self.is_dsv41
@@ -2553,6 +3289,15 @@ class MQALayer(MqaAttentionBase):
             and not is_in_breakable_cuda_graph()
         )
 
+        # 【块 6】prepare 三分支（对应块 2 的判定），三条都会写 KV。
+        #   返回值 kv 的语义：非 None 表示"KV 尚未写入"，交给 attention backend 写；
+        #   None 表示写入已经融进 prepare 的 kernel。
+        #
+        # ★ HCU 的落点：①② 都不成立（见块 2 的逐条件分析），一律走 ③
+        #     _forward_prepare —— 也【只有 ③ 带 overlap_layer_split_prefetch 参数】。
+        #   两条多流路径（①②）里没有任何 LayerSplit 钩子，且 kv 恒为 None
+        #   （KV 写已融进 K kernel）；③ 才会返回可能的 kv 非 None
+        #   （unified 双源 / target-verify / DSA-CP 那几种"留给 backend 写"的情形）。
         if enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.
@@ -2608,11 +3353,31 @@ class MQALayer(MqaAttentionBase):
                 overlap_layer_split_prefetch=overlap_layer_split_prefetch,
             )
 
+        # 【块 7】unified_kv 下 CP 需要把 packed KV 物化成可见的 noPE/RoPE 两半，
+        #   否则 attention 与 all-gather 读到的是未拆包的中间态。
         if unified_fp8_prefill and is_cp_active(forward_batch):
             # kv is the packed noPE half the fused prefill store left on the kv slot.
             kv, k_rope = _materialize_cp_unified_fp8_kv(
                 kv, k_rope, forward_batch, torch.cuda.current_stream()
             )
+        # ------------------------------------------------------------------
+        # ★ LayerSplit 的两段式：先"发起取数"，再"等取数完成"
+        #
+        # 背景：LS 下每个 CP rank 只拥有连续的一段层。算到别人的层时，
+        # 需要 owner 把"本次 query 真正会读到的那些页"搬过来。
+        #
+        # 取数分两轮集合通信（都在 KV 池内部，这里只是调用入口）：
+        #   第 1 轮：各 rank 把"我要读哪些页"写成掩码 → CP 内 all-reduce 求并集
+        #            → 取出并集里的页号（静态选页就在这里，见 staging.py）
+        #   第 2 轮：owner 把选中页的 KV 行紧凑拷进 staging → 广播给所有 rank
+        #
+        # overlap_layer_split_prefetch == True 时（HCU + V4.1 + CP + C1/C2 层），
+        # 第 1、2 轮已在 _forward_prepare 末尾发起（旁路流），这里只做"等待"，
+        # 从而与 Q 投影重叠；否则在这里补发起，紧跟着等。
+        #
+        # 注意：非 owned 层如果没有先 prefetch 过，池子会直接抛异常
+        # （_raise_for_missing_non_owned_prefetch）—— 这不是可选优化。
+        # ------------------------------------------------------------------
         if layer_split_prefill:
             pool = get_token_to_kv_pool()
             if not overlap_layer_split_prefetch:
@@ -2623,6 +3388,9 @@ class MQALayer(MqaAttentionBase):
             if x.shape[0] == 0 and not get_attn_tp_context().input_scattered:
                 return x
 
+        # 【块 9】谁负责写 KV：
+        #   kv 非 None → backend 在 attention 内按因果位置写（例如 target-verify、DSA-CP）
+        #   kv 为 None → prepare 已写完，这里传 q 只是满足 k is v 断言，attention 不会读它
         # save_kv_cache = kv is not None selects who writes the ring. When kv is
         # None the store was already fused into _forward_prepare* (decode) or
         # done inline, so the backend skips its own store_cache; pass `q` as a
@@ -2645,6 +3413,11 @@ class MQALayer(MqaAttentionBase):
             if _is_hip
             else None
         )
+        # 【块 10】注意力本体。两条 ABI：
+        #   unified   ：q_rope/k_rope/inv_rope 作为关键字参数传入（仅 HIP radix 后端消费）
+        #   非 unified：常规路径；图捕获时改走 BCG 版本
+        #   ★ attention 读的就是 KV 池：非 owned 层由池内部翻译成 staging 下标，
+        #     所以这里看到的 buffer 可能不是本 rank 自己算出来的结果。
         if unified:
             # only the HIP radix backend takes these; passing them always would
             # leave non-ROCm depending on the **_ in its forward() to drop them, and
@@ -2697,6 +3470,8 @@ class MQALayer(MqaAttentionBase):
                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
                 )
             o = o[:, tp_slice, :]
+        # 【块 11】输出投影（wo_a）阶段：可把 inverse RoPE 与 per-token 量化融进同一个 kernel。
+        #   与 KV 存储无关，但与"尾段"有关——bounded replay 下这里的行数只是每请求的尾行。
         if (
             self.wo_a_fp8
             and _wo_a_fp8_mxscale_fused_invrope is not None
@@ -3416,8 +4191,36 @@ class DeepseekV4DecoderLayer(nn.Module):
         Optional[torch.Tensor],
         Optional[torch.Tensor],
     ]:
+        # ==================================================================
+        # DeepseekV4DecoderLayer.forward —— 一层的两半
+        #
+        #   前半：mHC 边界（hc_post 上一层的输出 + hc_pre 本层的输入归一化）
+        #         → MQALayer（注意力；KV 读写、LayerSplit 预取都在里面）
+        #   后半：MoE（路由 → DeepEP 派发 → 专家计算 → 合并）
+        #         或 dense MLP（前若干层）
+        #
+        # 与三个重点机制的关系：
+        #   · LayerSplit：完全封装在 MQALayer → KV 池内部，本层不感知
+        #   · HiCache   ：不参与 forward，只在调度阶段做前缀命中/回载；
+        #                 回载会改写 owner 的持久 buffer，因此 LS 池需要
+        #                 invalidate_staging_for_hicache() 作废读状态
+        #   · DSpark    ：本层若在捕获集合中，模型层会在层返回后取出 hidden
+        #                 （见 DeepseekV4Model.forward 的捕获分支）
+        # ==================================================================
+        # 【块 0】本层是否启用跨层 mHC 融合。
+        #   融合时：上一层的 hc_post 与本层的 hc_pre 合成一次 kernel，
+        #   并把状态 (residual, post, comb) 延迟给下一层消费（见块 5）。
+        #   ★ V4.1 不看本分支：DeepseekV41Config 固定 hc_pre_from_prev_sublayer=True，
+        #     构造时把 use_fused 强制置 False，且模型层改走
+        #     DecoderLayer.forward_hc_pre_from_prev（不是本函数）。
+        #     因此本节及以下所有 use_fused 分支，对 V4.1 都是死代码，
+        #     它们服务的是 V4 Pro / 其他 eager 路径。
         use_fused = self.use_fused_mhc_post_pre
 
+        # 【块 1】注意力之前的 mHC 边界（融合路径）。
+        #   一次 kernel 完成：上一层 hc_post（通道混合 + 残差）＋本层 hc_pre
+        #   （Sinkhorn 权重 + 输入归一化）。fused 返回 None 表示当前形状/后端
+        #   不支持，退回块 1' 的逐段执行——两条路径数学等价。
         if prev_residual is not None and use_fused:
             # Dispatch cascade: aiter HIP (gfx95) -> Triton (gfx95 small-batch
             # <=64 tokens, or gfx1250 all sizes) -> TileLang -> None.
@@ -3474,6 +4277,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     )
                 else:
                     x_quant = None
+        # 【块 1'】非融合路径：只做本层 hc_pre（上一层的 hc_post 已在上一层返回前完成）。
         else:
             residual = hidden_states
             hidden_states, post, comb, norm_fused = self.hc_pre(
@@ -3492,6 +4296,13 @@ class DeepseekV4DecoderLayer(nn.Module):
             else:
                 x_quant = None
 
+        # 【块 2】注意力本体 = MQALayer.forward。
+        #   整条 forward 里唯一与 KV 打交道的入口，四件事都在里面：
+        #     · 写 KV：SWA 写本地行；ratio 1/2 的 source 层还要跑压缩器
+        #     · LayerSplit：发起取数（overlap 时在此之前的 Q 投影阶段发起）
+        #     · LayerSplit：等待取数（attention 之前必须就绪）
+        #     · 读 KV：由池把"非 owned 层"翻译成 staging buffer
+        #   maybe_use_decode_attn_tp 只在 decode 阶段切 attention 的 TP 组，prefill 不干预。
         with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
             hidden_states = self.self_attn(
                 x=hidden_states,
@@ -3500,6 +4311,8 @@ class DeepseekV4DecoderLayer(nn.Module):
                 x_quant=x_quant,
             )
 
+        # 【块 3】FFN 之前的 mHC 边界（与块 1 对称）。
+        #   融合路径一次完成"注意力输出 hc_post + FFN 输入 hc_pre"。
         if use_fused:
             post_attn_norm_weight = (
                 self._post_attention_layernorm_weight_bf16
@@ -3554,6 +4367,10 @@ class DeepseekV4DecoderLayer(nn.Module):
             if not norm_fused:
                 hidden_states = self.post_attention_layernorm(hidden_states)
 
+        # 【块 4】MoE / dense MLP 本体。
+        #   prefill CP 下，注意力 all-gather 之后每个 rank 手里已是完整 batch，
+        #   所以这里直接按完整 batch 做路由与 DeepEP 派发，不需要额外的 TP 收集。
+        #   注意：这里不承担"省 KV"的职责——省 KV 的是 LayerSplit，不是 MoE。
         hidden_states = self._run_moe_ffn_dp_sync(
             hidden_states,
             forward_batch,
@@ -3561,6 +4378,9 @@ class DeepseekV4DecoderLayer(nn.Module):
             input_ids_global=input_ids_global,
         )
 
+        # 【块 5】收尾。
+        #   非融合：本层自己完成 hc_post，返回 (hidden, None, None, None)
+        #   融合  ：把 (residual, post, comb) 延迟给下一层，最后一层由模型层补完
         if not use_fused:
             hidden_states = self.hc_post(hidden_states, residual, post, comb)
             return hidden_states, None, None, None
@@ -3601,27 +4421,112 @@ class DeepseekV4DecoderLayer(nn.Module):
         input_ids_global: torch.Tensor,
         seam_open: bool = True,
     ) -> mhc.HcState:
-        """The layer's two hyper-connections, each collapsing with the previous one's
+        """★ V4.1 真正走的层实现（eager ``forward`` 只服务 V4 Pro 等路径）。
+
+        The layer's two hyper-connections, each collapsing with the previous one's
         pre-mix. ``seam_open`` is False when the late-layer tail narrows the rows after
-        this layer, so nothing precomputed for the next one would still describe it."""
+        this layer, so nothing precomputed for the next one would still describe it.
+
+        为什么 V4.1 走这条而不是 ``forward``：
+          DeepseekV41Config 把 hc_pre_from_prev_sublayer 写死为 True（V4 Pro 默认
+          False）。该配置有两个连锁效果：
+            1. 构造时把 use_fused_mhc_post_pre 强制置 False（融合边界与
+               "同子层 pre-mix" 的语义冲突），所以 ``forward`` 里的融合分支
+               对 V4.1 是死代码；
+            2. 模型层因此改走本方法——它不返回 (hidden, residual, post, comb)，
+               而是用 mhc.HcState 把"上一层的 pre-mix 结果"直接交给下一层，
+               两个子层（attn / ffn）各折叠一次。
+
+        结构：两个内部函数 + 顺序调用
+          run_attn_hc ：combine(pre) → 注意力 → run_attn_post（产生下一个 pre）
+          run_ffn_hc  ：combine(pre) → MoE   → run_moe_post （产生下一个 pre）
+        注意 seam_open=False 时不给下一层预算 pre——因为晚层尾段会把行数收窄，
+        预先算好的 pre 就不再描述这些行。"""
+        # ── 跳转地图（本节每个调用落到哪，逐条列出）──────────────────────
+        #   self._init_boundaries()        → 本类 :3185，内部调 mhc.make_boundary
+        #   mhc.use_stats_stream(...)      → models/deepseek_v4_mhc.py :223
+        #   mhc.fork_stats_stream(...)     → deepseek_v4_mhc.py :395
+        #   mhc.combine(...)               → deepseek_v4_mhc.py :402
+        #                                     └─ _combine :419
+        #                                         └─ kernels/ops/layernorm/mhc.hc_combine
+        #   state.release()                → deepseek_v4_mhc.py :141（HcState.release）
+        #   self.self_attn(...)            → MQALayer.forward（_build_self_attn :3145
+        #                                     返回的就是 MQALayer）→ 再进 MQALayer 内部
+        #   self.self_attn.maybe_use_decode_attn_tp → MQALayer 的上下文管理器
+        #   mhc.run_attn_post(...)         → deepseek_v4_mhc.py :652
+        #                                     ├─ AttnOutput 分支 → kernels/ops/communication/
+        #                                     │   all_reduce_mhc_post_combine_norm
+        #                                     └─ 否则 → _post_fusion(...)
+        #   self._run_moe_ffn_dp_sync(...) → 本类 :3836（MoE 入口）
+        #   mhc.run_moe_post(...)          → deepseek_v4_mhc.py :686
+        #                                     ├─ deferred finalize 可融合 → 同一集合通信 kernel
+        #                                     └─ 否则 → _post_fusion(...)
+        #
+        # ── 首次进入时解析两个边界 ──────────────────────────────────────
         self._init_boundaries()
+        # 作用：把"本层 attn→ffn"和"本层 ffn→下一层 attn"这两个边界的
+        #      norm 与能力（能否把下一层的 norm 折进本次 post）解析出来。
+        #      ATTN[i]→MOE[i]  → local_boundary（post_attention_layernorm）
+        #      MOE[i]→ATTN[i+1]→ next_boundary （下一层的 input_layernorm）
+        #      延迟到首次 forward 才做：accepts_mxfp8 要等权重加载完成才定。
+        # ── 侧流（把 H(X) 挪出关键路径）────────────────────────────────
+        # ★ 这段有两个独立判据，缺一不可，但代码把它们放在了两处：
+        #     ① 模式判据 mhc.use_stats_stream(cfg, fb, x)
+        #          = cfg.pre_from_prev
+        #            and decode_like（decode 或带 draft 的 target_verify）
+        #            and (not is_sm90 or x.shape[0]==1 or 1<x.shape[0]<=64)
+        #        ★ 它【只看模式，不看侧流是否存在】—— HCU 上这里会返回 True。
+        #     ② 流是否存在 self.hc_stats_stream
+        #          模型构造时才创建：
+        #            _is_cuda and (is_blackwell or is_sm90)
+        #            and SGLANG_OPT_USE_MULTI_STREAM_OVERLAP（默认 True）
+        #            and config.hc_pre_from_prev_sublayer
+        #        ★ HCU 上 _is_cuda 为假 ⇒ 恒为 None。
+        #
+        #   ⇒ HCU 上：①返回 True、②赋成 None，
+        #     于是 fork_stats_stream / mix_stats / _compute_triplet 里
+        #     所有 `if stats_stream is not None` 全部落空 → M 仍在主流程内联执行。
+        #     也就是说：这个 if 在 HCU 上"看起来进了"，实际是空转（等价于不做）。
+        #
+        #   为什么要有侧流：H(X) 只依赖 X_l、不依赖 y_l，而它要赶在 post 写回之前
+        #   完成；子层的执行时间就是可用的窗口（见 mhc 模块 docstring 的"带宽阶梯"）。
+        #   为什么只在 decode-like 开：extend 时子层本身很长，重叠收益被淹没，
+        #   而多一条流反而增加同步与显存占用。
         stats_stream = None
         if mhc.use_stats_stream(self.hc_cfg, forward_batch, state.residual):
-            stats_stream = self.hc_stats_stream
+            stats_stream = self.hc_stats_stream      # ← HCU 上这里是 None
 
         def run_attn_hc(state: mhc.HcState) -> mhc.HcState:
+            """第一个子层：combine(pre) → 注意力 → post（并预算下一子层的 pre）。"""
             assert self.attn_hc is not None
             residual = state.residual
+            # ↑ 先把残差取出来单独持有：combine 之后 state 会被 release，
+            #   但 post 阶段还要用这份残差。
             quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
+            # ↑ 若注意力吃 MXFP8 的"已打散"输入，combine 时可以顺手量化并
+            #   把 swizzled 版本塞进这个 list，省一次量化 kernel。
             mhc.fork_stats_stream(stats_stream)
+            # ↑ 把当前流切到 stats 流（或什么都不做）——必须与 combine 配对使用。
             x = mhc.combine(self.attn_hc, state, quantized)
+            # ↑ 【子层输入】= norm(Σ_k pre[k] * R[k])
+            #   入口处有短路：若上一次 post 已经留下了 state.input
+            #   （HcQuantized / HcNormed），直接复用，不再重算。
             state.release()
+            # ↑ 立刻清空 state.streams / pre / input：
+            #   残差已被局部变量 residual 别住，这里放手是为了不再"钉住"
+            #   那块显存（模型循环里还持有着 state 的旧引用）。
             del state
             world_size = self.self_attn.attn_tp_size
+
             fuse_all_reduce_mhc = self._can_fuse_attn_mhc and can_fuse_all_reduce(
                 x.shape[0], self.hc_cfg.hidden
             )
+            # ↑ 能否把"注意力输出的 all-reduce"与"mHC 的 post+combine+norm"
+            #   合成一个集合通信 kernel；行数太小/太大都不划算，
+            #   所以 can_fuse_all_reduce 还要看 (tokens, hidden) 的形状。
             with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+                # ↑ 上下文管理器：decode 时临时换成另一套 TP 划分（attn_tp 与
+                #   tp 不同），退出即还原。
                 y = self.self_attn(
                     x=x,
                     positions=positions,
@@ -3629,6 +4534,9 @@ class DeepseekV4DecoderLayer(nn.Module):
                     x_quant=quantized[0] if quantized else None,
                     defer_all_reduce=fuse_all_reduce_mhc,
                 )
+                # ↑ 【注意力本体】→ MQALayer.forward
+                #   defer_all_reduce=True 时它不自己 reduce，而是返回 AttnOutput
+                #   （带着未归约的 partial），让 post 的集合通信 kernel 一起做。
             del x
             return mhc.run_attn_post(
                 self.attn_hc,
@@ -3639,20 +4547,56 @@ class DeepseekV4DecoderLayer(nn.Module):
                 world_size=world_size,
                 mode=forward_batch.forward_mode,
             )
+            # ↑ 【注意力 post】返回新的 HcState：
+            #   · y 是 AttnOutput（融合路径）→ all_reduce_mhc_post_combine_norm
+            #     一次 kernel 里做 all-reduce + post 混合 + 下一个 pre 的 combine+norm
+            #   · 否则 → _post_fusion：算出新的 residual 与 pre，
+            #     并尝试把 local_boundary.norm 折进去（norm_fusable 为真时）
 
         def run_ffn_hc(state: mhc.HcState) -> mhc.HcState:
+            """第二个子层：combine(pre) → MoE → post（给下一层留 pre）。"""
+            # self.ffn_hc：FFN 子层的 mHC 描述（pre/post 混合系数 + norm）。
+            #   没配它说明这层 FFN 不走 mHC（例如 dense 层走了别的路径），不该进来。
             assert self.ffn_hc is not None
+            # 4 条残差流 [T, hc_mult, H]。末尾的 run_moe_post 要拿它做混合，
+            #   所以先取出来 —— 下面的 state.release() 会把它从 state 上摘掉。
             residual = state.residual
+            # 让旁路流从当前流"接管"（stats_stream.wait_stream(当前流)）：
+            #   之后 triplet（pre/post/comb 系数）的计算在旁路流上跑，与下面的 MoE 并行，
+            #   主流程不必等它算完。stats_stream 为 None 时是空操作（单流回退）。
+            # FFN 的输入 = norm(Σ_k pre[k] · R[k])。
+            #   ★ 可短路：若上一层的 post 已经为下一层预计算好（留下 HcNormed 或
+            #     HcQuantized），这里直接复用那份结果，不再重算混合 + norm。
             precomputed = state.stats
             if precomputed is None:
                 mhc.fork_stats_stream(stats_stream)
             x = mhc.combine(self.ffn_hc, state)
+            # ↑ 这里没有 quantized 参数：MoE 的入口量化在 _run_moe_ffn_dp_sync 里。
+            # 显式释放 HcState：它可能还持有 residual / input 的引用。
+            #   下面整个 MoE 期间不再需要它，早放掉能少占一份激活显存。
             state.release()
             del state
             nxt = self.next_boundary if seam_open else None
+            # ↑ seam_open=False 表示"本层之后晚层要收窄成尾段行"：
+            #   此时不要为下一层预算 pre —— 那些行马上就不存在了，
+            #   预算出来也是废的（而且会按错的行数分配缓冲）。
+            # 能否把 MoE 的 post-experts all-reduce 融进后面的 mHC post（一次 kernel 做完）：
+            #   ① _can_fuse_ffn_mhc —— 结构条件（mlp.tp_size==4、非 EP a2a、
+            #      非 shared_expert_tp1、不跳过 post-experts reduce、can_fuse_post(hc_cfg)）
+            #   ② can_fuse_all_reduce(rows, hidden) —— 形状条件（token 数在融合 kernel 上限内）
+            #   两者都满足才融；否则走普通"先 reduce 再 post"。
             fuse_all_reduce_mhc = self._can_fuse_ffn_mhc and can_fuse_all_reduce(
                 x.shape[0], self.hc_cfg.hidden
             )
+            # 跑 MoE（内部：router topk → LPLB solve → dispatch → experts → combine）。
+            #   参数逐个：
+            #     x                    FFN 的输入（已压成 1 条流）
+            #     input_ids            本 rank 的行（路由用；hash 路由时也用）
+            #     input_ids_global     全局 token id（注意力-DP / CP 下路由需要全局视角）
+            #     return_moe_output    ★ 要融合时【必须】为 True：让 MoE 原样返回 MoEOutput
+            #                          （gemm2_out / expanded_idx / expert_weights / shared），
+            #                          而不是先自己 all-reduce 成 hidden —— 否则 post 那边
+            #                          没东西可融，还会多一次 reduce。
             y = self._run_moe_ffn_dp_sync(
                 x,
                 forward_batch,
@@ -3660,7 +4604,26 @@ class DeepseekV4DecoderLayer(nn.Module):
                 input_ids_global=input_ids_global,
                 return_moe_output=fuse_all_reduce_mhc,
             )
+            # ↑ 【MoE 本体】→ 本类的 _run_moe_ffn_dp_sync（定义在本函数下方）
+            #   它内部按三种角色分流：
+            #     · 路由：gate（hash 路由时用 input_ids_global）
+            #     · 派发：deepep/megamoe 的 dispatch（或 TP-MoE 的 gather）
+            #     · 归约：reduce_results / all-reduce
+            #   return_moe_output=True 时返回 MoEOutput（可能带 deferred finalize），
+            #   把"最终化 + 共享专家相加 + all-reduce"留给 post 的融合 kernel。
+            # MoE 已用完输入，立刻放掉：峰值显存少一份 [T, H]。
             del x
+            # FFN 的后处理：post 混合（用上面存的 residual）+ 可能的 all-reduce 融合。
+            #   参数逐个：
+            #     self.ffn_hc        复用同一套混合系数描述（pre 已在 combine 用过）
+            #     y                  两种类型：
+            #                          · Tensor    → 普通路径，自己 finalize 再 reduce
+            #                          · MoEOutput → deferred finalize，交给融合 kernel
+            #     residual           第 2 行存的那份 4 条流（release 之后 state 上已没有）
+            #     stats_stream       旁路流；这里汇合，等 triplet 算完
+            #     next=nxt           可选：把"下一层边界"一并做掉（norm / 量化下一层输入）
+            #     world_size         ★ 是【MoE 的 TP 组】mlp.tp_size，不是 attn 的 tp_size ——
+            #                        all-reduce 要按专家切分的那一组来做
             return mhc.run_moe_post(
                 self.ffn_hc,
                 y,
@@ -3670,9 +4633,25 @@ class DeepseekV4DecoderLayer(nn.Module):
                 world_size=self.mlp.tp_size,
                 precomputed=precomputed,
             )
+            # ↑ 【MoE post】两种走法：
+            #   · out 是 MoEOutput 且 is_deferred_finalize(out.routed) 且形状允许
+            #       → 走同一个集合通信 kernel（finalize + shared add + all-reduce，
+            #         若给了 next 还会顺手量化下一层的输入）
+            #   · 否则 → 自己 finalize，然后 _post_fusion
 
         return run_ffn_hc(run_attn_hc(state))
+        # ↑ 顺序固定：attn 子层 → ffn 子层。
+        #   两个子层各"折叠"一次 mHC：
+        #     combine(pre) 把 hc_mult 条流按上一层的 mixing 系数压成 1 条
+        #     post(…)      把子层输出加回 hc_mult 条流，并算出【下一个】pre
 
+    # 【MoE 入口】本层后半段：MoE（或 dense MLP）+ 必要的 DP 同步。
+    #   三个角色的分工：
+    #     · 路由：用 input_ids / input_ids_global 做专家选择；注意力-DP 下需要全局 id
+    #     · 派发：DeepEP / a2a 按完整 batch 派发（CP 下每个 rank 都有完整 batch，
+    #             所以这里不需要额外的 TP 收集）
+    #     · 归约：专家输出合并，按需做 DP/TP 的 all-reduce
+    #   与 KV 无关：本函数既不读也不写 KV。KV 显存问题全部在注意力侧（LayerSplit）解决。
     def _run_moe_ffn_dp_sync(
         self,
         hidden_states: torch.Tensor,
@@ -4276,6 +5255,14 @@ class DeepseekV4Model(nn.Module):
 
         # Decoder SWA bounded replay: layers past the last kv_source layer run over
         # each request's last SWA_WINDOW extend tokens only.
+        #
+        # ★ decoder bounded replay 的分界线就在这里：
+        #   最后一个 kv_source 层（V4.1 是 L20）之后的层都算"晚层"，它们
+        #   不自建压缩记忆，直接读 source 层产出的 C1/C2，所以只需要最后
+        #   SWA_WINDOW 个 token 的局部窗口就够。
+        #
+        # 下面的 assert 是整条优化成立的前提：晚层若自带压缩（ratio 4/128），
+        # 就必须见过全部 token，不能只算尾段。V4.1 的 ratio ⊆ {0,1,2} 满足该前提。
         self.late_layer_start: Optional[int] = None
         if get_exec().features.enable_decoder_swa_bounded_replay:
             assert config.kv_source_layer_ids, (
@@ -4331,6 +5318,14 @@ class DeepseekV4Model(nn.Module):
 
     def _check_late_layer_tail_readers(self, forward_batch: ForwardBatch) -> None:
         # Rows outside the tail are never computed past the last kv_source layer.
+        #
+        # 这是 decoder SWA bounded replay 的正确性护栏：晚层只算了每请求最后
+        # 128 行，因此任何"需要读到尾段之外那些行"的请求都必须被拒绝，而不是
+        # 悄悄返回错的 logprob：
+        #   · CaptureHiddenMode.FULL 且非 DSpark 捕获 → 需要全部 prompt 行的 hidden
+        #   · 需要 prompt logprob（logprob_start_len 早于 prompt 末尾）→ 需要那些行
+        # 允许的情形：只要所有 prompt 行的 hidden 都要（即不裁剪），或者只关心
+        # 输出 token 的 logprob。
         if (
             forward_batch.capture_hidden_mode == CaptureHiddenMode.FULL
             and self.dspark_layers_to_capture is None
@@ -4362,9 +5357,19 @@ class DeepseekV4Model(nn.Module):
         dspark_aux_hidden_states: AuxHiddenStateAccumulator,
         dspark_layers_to_capture: Optional[List[int]],
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
+        # 【块 1】约束：本路径不支持 PP。原因是 mHC 的 pre-mix 状态要在层间原样传递，
+        #   跨 PP stage 的 IPC 目前没有把它序列化的协议。
         assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
         hash_ids = None
+        # 【块 2】是否处于 prefill CP 的 extend。
+        #   HCU 用 dsa_use_prefill_cp（legacy 元数据），其他平台用 is_cp_active（策略 CP）。
+        #   该标志决定 engram 哈希要不要按"全序列算完再取本 rank 行"处理。
         cp_extend = (
+        # 【块 3】Engram（n-gram 哈希记忆）的输入准备。
+        #   n-gram 哈希需要每个 token 的"前驱"，所以 CP 下必须先用全序列算哈希、
+        #   再按 (rank, cp_size) 步长取本 rank 的行——不能只拿本地 token 算，
+        #   否则跨 rank 边界的那几个 n-gram 会算错。
+        #   末尾按 hidden 行数补零（执行 padding 行）。
             dsa_use_prefill_cp(forward_batch)
             if _is_hcu
             else is_cp_active(forward_batch)
@@ -4380,6 +5385,19 @@ class DeepseekV4Model(nn.Module):
                     if _is_hcu
                     else int(forward_batch.attn_cp_metadata.total_seq_lens)
                 )
+                # ★ 这里取的是 forward_batch.input_ids，不是上面被重绑的局部
+                #   变量 input_ids —— 这一点最容易看混：
+                #     · 局部 input_ids  ：已被 cp_round_robin_input_ids 切成
+                #                        rank-local（或 rank-major 重排）
+                #     · forward_batch.input_ids：整个 forward 都没被改过，
+                #                        仍是【切分前的全序列】
+                #   CP 只改"局部变量"，不改 batch 字段，所以全序列在这里还能拿到。
+                #
+                #   为什么必须用全序列：n-gram 哈希要看每个 token 的前 n-1 个前驱，
+                #   而前驱可能落在别的 rank 上。若只拿本地 token 算，
+                #   跨 rank 边界的那些 n-gram 全错（比例约 (n-1)/cp_size）。
+                #   EngramHasher 内部也有断言把这条写明：
+                #     "engram extend needs global token ids before CP sharding"
                 global_ids = forward_batch.input_ids[:total]
                 if self.engram_hasher.image_token_id is not None:
                     # forward_batch.input_ids misses the image-pad remap the
@@ -4388,9 +5406,25 @@ class DeepseekV4Model(nn.Module):
                         global_ids >= MM_PAD_SHIFT_VALUE,
                         self.engram_hasher.image_token_id,
                     )
+                # ① 哈希是在【全局】行上算的：
+                #      hash_ids 形状 [total, L, C]
+                #        total = 全局行数（含执行 padding），例 136
+                #        L     = engram 层数，C = n-gram 阶数
+                #      第 i 行 = 全局第 i 个 token 的哈希（已用前驱算好）
                 hash_ids = self.engram_hasher(global_ids, forward_batch)
                 parallel = get_parallel()
+                # ② 取本 rank 的行，规则与切 hidden 完全一致（i % cp_size）：
+                #      [rank::cp] 的第 k 项 = 全局第 rank + k*cp 行
+                #      正好等于 cp_split_and_rebuild_data 里本 rank 的第 k 行。
+                #      例：cp=8、total=136 → 每个 rank 17 行。
+                #    为什么可以直接切：哈希是【逐行独立】的（每行的前驱已在
+                #    全局输入里算进去），所以切行不破坏结果。
                 hash_ids = hash_ids[parallel.attn_cp_rank :: parallel.attn_cp_size]
+                # ③ 本 rank 的 hidden 可能比切片多几行 —— 那是"每 rank 物理长度
+                #    对齐"补出来的（cp_v2 的 pad_local_rows / per_rank_actual_token
+                #    会把它对齐到 cp_size 的倍数；例如逻辑 17 行 → 物理 24 行）。
+                #    这些行没有真实 token，补【全零哈希】占位即可，
+                #    保证与 hidden 逐行对齐、后续按行索引不越界。
                 pad_rows = hidden_states.shape[0] - hash_ids.shape[0]
                 if pad_rows > 0:
                     hash_ids = torch.cat(
@@ -4404,6 +5438,59 @@ class DeepseekV4Model(nn.Module):
                 )
             else:
                 hash_ids = self.engram_hasher(input_ids, forward_batch)
+        # 【块 4】decoder bounded replay 的分支：决定本次层循环跑到哪一层、
+        #   以及是否要在中途把行数切换到"尾段"。
+        #
+        #   两种"早停"各不相同，别混：
+        #     · end_layer < self.end_layer → 后面的层【根本不执行】（mid-chunk）
+        #     · tail != None              → 层照跑，但在 late_layer_start 处
+        #                                   【把行换成尾段】（最后一段 chunk）
+        #
+        #   三分支：
+        #     ① 未开 replay（late_layer_start is None）
+        #          end_layer = 全部层，tail = None —— 普通全量 prefill
+        #     ② 开了 + 本批是中段 chunk（skip_late_layers 为真）
+        #          end_layer = late_layer_start —— 晚层这些行没人读，直接不跑
+        #          判据见 _skips_late_layers：每请求在本 chunk 之后还有
+        #          ≥ SWA_WINDOW 个 prompt token
+        #     ③ 开了 + 本批是最后一段
+        #          tail = tail_forward_metadata.late_layer_tail，
+        #          到 late_layer_start 时按 tail.rows 切行（见块 7）
+        #
+        #   进入前先 _check_late_layer_tail_readers 做护栏：要 prompt logprob /
+        #   全量 prompt hidden 的请求直接拒绝（晚层没算那些行）。
+        #
+        #   ★ 一个容易困惑的点：SWA 是逐请求、逐位置不同的，为什么这里
+        #     可以按【批】做决定？—— 两者不在同一层：
+        #       · 窗口本身：逐【行】表达。swa_topk_lengths[i] = min(128, 该行位置+1)、
+        #         窗口下界 floor 也是每行一个值、swa_page_indices[i] 每行一串页。
+        #         所以一个 kernel 天然能处理"各请求窗口长度不同"。
+        #       · "晚层要不要全量行"：只能批级，因为一次 forward 只有一个层循环、
+        #         一套张量形状。所以用 all() 保守判定：
+        #           _skips_late_layers 要求【每个】请求都还剩 ≥ SWA_WINDOW 个
+        #           prompt token 才整批跳过；只要有一个请求已经到最后一段，
+        #           就整批不跳（跑晚层）。
+        #       · 尾段长度本身也是逐请求的：min(128, extend_len)，靠 ragged
+        #         拼接 + extend_seq_lens 表达（例 extend=[200,37] → 尾长 [128,37]）。
+        #     混合批（部分请求已到末尾、部分还在中段）时退化为"多算一点"：
+        #     中段那些请求的尾行位置 > 128 之后才会被读到，写了也没人读，无害。
+        #
+        #   ★ ③ 里为什么可以假定 tail_forward_metadata 非 None：
+        #     它由 init_forward_metadata 按三个条件建：
+        #        enable_decoder_swa_bounded_replay（等价于 late_layer_start 非 None）
+        #        and is_extend_without_speculative()
+        #        and not skip_late_layers
+        #     与这里进 ③ 的条件完全镜像，所以成立。
+        #
+        #   ★ is_extend_without_speculative()（forward_batch_info.py）：
+        #        is_extend() and not is_target_verify()
+        #     is_extend() 包含 {EXTEND, MIXED, TARGET_VERIFY, SPLIT_PREFILL,
+        #     DLLM_EXTEND}（DRAFT_EXTEND_V2 默认不算），而 TARGET_VERIFY 是
+        #     投机验证步 —— 它也叫"extend"，但不是新 prompt，没有"晚层只算
+        #     尾行"的语义（_can_run_tbo 的注释也点了这条 "MTP target-verify
+        #     also reports is_extend()"）。所以要减掉它。
+        #     注意 MIXED（chunked prefill 里含 decode）仍在这个集合里，
+        #     而 _skips_late_layers 内部只认 == EXTEND，所以 MIXED 会走 ③。
         tail = None
         end_layer = self.end_layer
         if (
@@ -4417,7 +5504,18 @@ class DeepseekV4Model(nn.Module):
                 end_layer = self.late_layer_start
                 _log_mid_chunk_decoder_skip_once(end_layer)
             else:
+                # 注意这里只取【行清单】，不是整份元数据：
+                #   attn_backend.tail_forward_metadata : DSV4Metadata  尾段的整份元数据
+                #     └─ late_layer_tail : LateLayerTail               尾段的"行描述"
+                # 块 4 只需要"哪些行"（token_indices / positions /
+                # extend_seq_lens / real_rows），整份元数据要等走到
+                # late_layer_start 时才由 enter_late_layer_tail 整体换上
+                # （那时才切 self.forward_metadata 指针）。
                 tail = attn_backend.tail_forward_metadata.late_layer_tail
+        # 【块 5】mHC 状态初始化。
+        #   HcState 携带 residual 与"上一层的 pre-mix"；本路径的层不返回元组，
+        #   而是返回新的 HcState，从而把 pre 直接交给下一层。
+        #   assert not sp_active：mHC 假设每 rank 持有完整 token 行。
         saved_full = None
         # A pending post never meets a residual reader: the HIP boundary's defer_post
         # gate excludes Engram/DSpark-capture layers and the model end.
@@ -4428,6 +5526,11 @@ class DeepseekV4Model(nn.Module):
         # must not re-evaluate it, and it must stay False whenever a tail is in play.
         fused_boundary = _is_hip and _hip.fused_boundary_allowed(forward_batch, tail)
         for i in range(self.start_layer, end_layer):
+            # 【块 7】进入晚层的切换点：把整个批从"全序列行"收窄成"每请求尾段行"。
+            #   state / input_ids / positions / hash_ids 全部按 tail.rows 取行；
+            #   saved_full 保存原状，循环结束后由 exit_late_layer_tail 还原。
+            #   ★ 这一步是 bounded replay 的实质：晚层只算这 128 行，
+            #     因此晚层的 SWA KV 也只有这些行被写。
             if tail is not None and i == self.late_layer_start:
                 # Decode reaches back at most SWA_WINDOW positions.
                 saved_full = attn_backend.enter_late_layer_tail(forward_batch)
@@ -4439,6 +5542,32 @@ class DeepseekV4Model(nn.Module):
                 positions = tail.positions
                 if hash_ids is not None:
                     hash_ids = tail.rows(hash_ids)
+            # 【块 8】Engram 注入：把 n-gram 记忆加进残差（只在本层配置了 engram 时）。
+            #   V4.1 的多模态特例：图像占位 token 保留 engram 之前的值。
+            #   尾段模式下不需要额外取行——此处 state 已是尾段。
+            #
+            # ★ engram(...) 最终落到哪（三层，都是"查表 + 线性 + gated add"）：
+            #     self.layers[i].engram(...)                layers/engram.py  Engram.forward
+            #       ├─ ① self.embed(hash_ids, ...)          EngramEmbedding.forward
+            #       │       └─ engram_gather(...)           kernels/ops/embeddings/engram_gather.py
+            #       │          输入 fp8 e4m3 表 + e8m0 block scale，
+            #       │          gather 时按块反量化成 bf16（零行 = id 不在本分片）
+            #       │     shared 布局：整表一次 gather
+            #       │     非 shared   ：每 TP rank 只查自己那段行 → 未拥有填 0
+            #       │                   → all_reduce 合并（恰好一份非零）
+            #       │     CP(=cp_all_tokens)：先在 CP 组 all_gather【索引】，
+            #       │                  各 rank 用同一批索引查表，再取本 rank 切片
+            #       │     DP-attention：先用 get_global_dp_buffer_len 把各 rank 索引拼起来
+            #       ├─ ② self.wkv(emb.flatten(-2))          ReplicatedLinear（MXFP8 GEMM）
+            #       │     [T, n_cols, dim] → [T, n_cols*dim] → [T, (hc_mult+1)*dim]
+            #       └─ ③ engram_gate(x, kv, q_weight, k_weight, eps, clamp)
+            #              └─ fused_engram_gate(...)        kernels/ops/embeddings/engram_gate.py
+            #                  kv 的布局 = hc_mult 个 key + 1 个共享 value；
+            #                  每个 hc 通道用各自的 key 与那个 value 算 gate，
+            #                  于是【同一个 value 被加进所有通道副本】。
+            #
+            #   hash_ids 形状 [T, n_engram_layers, n_hash_cols]，
+            #   这里 [:, engram.layer_hash_index] 取【本层这一列】→ [T, n_hash_cols]。
             engram = self.layers[i].engram
             if engram is not None:
                 before_engram = state.residual
@@ -4460,18 +5589,64 @@ class DeepseekV4Model(nn.Module):
                         hidden_states,
                     )
                 state = state.with_residual(hidden_states)
+            # 【块 9】DSpark 捕获点（V4.1 的真实位置）。
+            #   捕获的是"本层的注意力输入"——即 state.residual，在 combine/pre 之后、
+            #   注意力之前，不是层输出。draft 模型据此在这些层上起草。
+            #   若本层在尾段之前，捕获要先按 tail 取行，保证与后续读取的行序一致；
+            #   这也解释了为什么 mid-chunk 跳过晚层时，捕获列表仍要在循环外补齐。
             if capture_dspark and i in dspark_layers_to_capture:
                 # The draft head reads the attention input of its target layers.
                 aux = state.residual
                 if tail is not None and i < self.late_layer_start:
                     aux = tail.rows(aux)
                 dspark_aux_hidden_states.append(aux.mean(dim=1))
+            # 【块 10】层执行上下文：图路径下不加专家分布记录（捕获期不能插观测），
+            #   否则记录当前层号。
             ctx = (
                 nullcontext()
                 if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
                 else get_global_expert_distribution_recorder().with_current_layer(i)
             )
             with ctx:
+                # 【块 11】HIP 专用快路径：一层内的 mHC 边界被融进单个 kernel。
+                #   与块 12 语义等价，只是省掉多次 kernel 启动。
+                #
+                # ★ HCU 会不会进这里？—— 不会，恒走块 12。两个条件逐个看：
+                #   ① _is_hip            ：HCU 上是 True（is_hcu() 第一句就要求 is_hip()；
+                #                           HCU 是 HIP 后端，gcn arch 为 gfx936/938/928）
+                #   ② hc_boundary_fused  ：在 DecoderLayer.__init__ 里由
+                #                           _hip.init_decoder_layer 设定为
+                #                             _is_gfx95_supported
+                #                             and hc_pre_from_prev_sublayer
+                #                             and hc_mult == 4
+                #                           而 is_gfx95_supported() 要求 gcnArchName 里
+                #                           含 "gfx95" —— HCU 的 arch 是 gfx936/938/928，
+                #                           所以这里恒为 False。
+                #   ⇒ True and False → 跳过，走下面的 forward_hc_pre_from_prev。
+                #
+                #   块 11 到底省了什么：把本层 FFN 的 hc_post 推迟（HcPending），
+                #   留到下一层的边界 kernel 里和它的 hc_pre 一起算 —— 一次启动代替
+                #   两次；数值结果与块 12 完全一致（见 forward_layer_fused_boundary
+                #   的 docstring，以及 defer_post 在 Engram / DSpark 捕获层上的例外）。
+                #
+                # ★ 但要说清"HCU 走块 12 没有损失"这句话不严谨：
+                #   HCU 上【确实少了这次融合】，代价是每层多一次 kernel 启动。
+                #   量级估计：40 层 × ~1 次 × 2~4 µs ≈ 80~160 µs / 次 forward；
+                #   相对千 token 级 prefill（几十 ms）< 1%，decode 步里约 0.5~1%。
+                #   所以准确说法是"没有相对回退"，而不是"没有优化空间"。
+                #
+                # ★ 为什么 HCU 拿不到这条融合（三条硬约束）：
+                #   ① V4.1 用不了通用的跨层 post+pre 融合：
+                #        hc_pre_from_prev_sublayer=True → use_fused_mhc_post_pre
+                #        被显式置 False（pre 已经由上一层顺带算出，语义变了）；
+                #   ② 通用融合在 upstream 就排除了 HCU，注释原话：
+                #        "HCU has no TileLang mHC kernel, so it must never take
+                #         this path."（deepseek_common/amd/deepseek_v4_fused_mhc.py）
+                #   ③ 块 11 这条是 gfx950 专用替代方案，依赖 aiter/ROCm 侧 kernel
+                #        （mhc_post_split_h / hc_boundary_fused_deferred），
+                #        HCU 上没有对应实现 → hc_boundary_fused 恒 False。
+                #   要做的话需要给 HCU 写一个"post 推迟 + 下个边界一起算"的融合
+                #   kernel（HcPending 协议照搬即可），属于待做的优化项。
                 if fused_boundary and self.layers[i].hc_boundary_fused:
                     state = _hip.forward_layer_fused_boundary(
                         self,
@@ -4484,6 +5659,9 @@ class DeepseekV4Model(nn.Module):
                         capture_dspark=capture_dspark,
                     )
                     continue
+                # 【块 12】常规路径：带"上一层的 pre-mix"跑本层（见 DecoderLayer.forward_hc_pre_from_prev）。
+                #   seam_open 与尾段相关：尾段切换发生在下一层时，不预先算下一层的 pre。
+                #   这里是注意力与 MoE 的真正入口，KV 读写全部发生在这一层调用内部。
                 state = self.layers[i].forward_hc_pre_from_prev(
                     positions=positions,
                     state=state,
@@ -4493,6 +5671,9 @@ class DeepseekV4Model(nn.Module):
                     seam_open=tail is None,
                 )
         # The last run layer may have deferred its post to the next one.
+        # 【块 13】收尾物化：最后一层可能把 hc_post 延迟了，这里补完。
+        #   若因 mid-chunk 只跑了前半段层，DSpark 仍需把列表补齐（用当前 residual），
+        #   因为捕获列表必须完整，否则 draft 侧会缺层。
         state = state.materialized(self.layers[end_layer - 1].hc_cfg)
         if end_layer < self.end_layer and capture_dspark:
             # Keep the capture list whole; these rows precede every SWA window
@@ -4500,6 +5681,8 @@ class DeepseekV4Model(nn.Module):
             for i in sorted(dspark_layers_to_capture):
                 if i >= end_layer:
                     dspark_aux_hidden_states.append(state.residual.mean(dim=1))
+        # 【块 14】退出尾段并返回：还原 forward_batch 的全序列视图，
+        #   返回 (residual, pre, tail)。pre 供模型层用 hc_combine 算出最终 hidden。
         if saved_full is not None:
             attn_backend.exit_late_layer_tail(saved_full, forward_batch)
             return state.residual, state.pre, tail
@@ -4631,6 +5814,27 @@ class DeepseekV4Model(nn.Module):
         input_embeds: Optional[torch.Tensor],
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+        # ==================================================================
+        # DeepseekV4Model.forward —— 整个 forward 的主干（骨架，按阶段读）
+        #
+        # ① 输入准备：embedding（首 rank）或 PP 接续；mHC 通道广播
+        # ② Prefill CP 切分：把 [总 token] 切成 [本 rank 的 token]
+        #      legacy 路径（HCU 在用）在这里切；策略路径（cp_v2）在 runner 里切
+        # ③ 确定 DSpark aux 捕获集合（哪些层的 hidden 要留给 draft 模型）
+        # ④ 判定是否走 TBO（two-batch-overlap）；捕获 DSpark 时不走
+        # ⑤ 层循环：每层 = mHC 边界 → MQALayer（注意力 + KV 读写）→ MoE
+        #      ★ LayerSplit / HiCache 的钩子都在 MQALayer 和 KV 池内部，
+        #        本函数只负责把 forward_batch / positions 正确切好传下去
+        # ⑥ 输出 CP all-gather：把各 rank 的 token 还原成完整序列
+        # ⑦ DSpark aux 打包 + PP 转发
+        # ⑧ 交给 ForCausalLM 出 logits（本函数只返回 hidden/aux）
+        #
+        # 读代码时的关键区分：
+        #   - "计算怎么切" 由本函数决定（②⑥）
+        #   - "KV 存在哪、从哪读" 由 KV 池决定（LayerSplit / HiCache）
+        #   - "KV 传不传给 D" 由 disaggregation 决定
+        #   三者互不耦合，出问题时先定位属于哪一类。
+        # ==================================================================
         cp_v2_active = is_cp_v2_active(forward_batch)
         use_prefill_cp = (
             dsa_use_prefill_cp(forward_batch)
@@ -4641,11 +5845,60 @@ class DeepseekV4Model(nn.Module):
         local_dspark_aux_hidden_states: List[torch.Tensor] = []
         deferred_mhc_input = None
         mhc_cp_split_done = False
+        # 【块 1】输入准备。
+        #   首 rank：embedding + mHC 通道复制（hidden 变成 [tokens, hc_mult, hidden]）。
+        #     例外：HCU legacy CP 下若马上要切 token，可推迟复制，避免"先复制再切"的浪费。
+        #   非首 rank：从 PP 通道取 hidden（2D），这里 unflatten 回 3D mHC 形状。
+        #
+        # ==================================================================
+        # 「推迟复制」这条捷径的七道门 + 两条下游出口
+        # ==================================================================
+        # 默认行为（else 分支）：
+        #     hc_broadcast(x, hc_mult): [T, H] → [T, hc_mult, H]，每个通道都是 x 的副本
+        #     （mHC 的初始 residual 需要 hc_mult 份相同的 hidden）
+        #   然后【块 ②】再按 CP 把手行切掉 7/8。于是先 materialize T×hc_mult 行、
+        #   再扔掉 7/8 —— hc_mult=4 时白写 3.5 份。
+        #
+        # 推迟路径（deferred_mhc_input）省掉的正是这部分：
+        #   先不复制，带着 2D 的 x 继续往下走，等 run_tbo 判定完（第 4950 行）再：
+        #     · not run_tbo → _repeat_mhc_input_on_cp_rank()
+        #         直接产出 [T/cp, hc_mult, H]：取行 + 复制通道一步完成
+        #         （LightOp 有融合 kernel mhc_repeat_cp_sglang，否则回退
+        #           x[cp_rank::cp_size].unsqueeze(1).repeat(1, hc_mult, 1)）
+        #         并置 mhc_cp_split_done=True，让块 ② 跳过 hidden 的切分
+        #         （positions/input_ids 仍要切，见块 ②）
+        #     · run_tbo → 退回朴素 repeat：TBO 先把【全行】分给孩子，
+        #       每个孩子在各自流里再切，融合不成立
+        #
+        # ★ 七道门（任一不成立就走 hc_broadcast）：
+        #     ① _FUSE_MHC_REPEAT_CP_SPLIT     环境变量开关，
+        #        默认 False（environ.py: SGLANG_DSV4_FUSE_MHC_REPEAT_CP_SPLIT=EnvBool(False)）
+        #        → 本部署未设置，所以【默认走 else，不推迟】
+        #     ② _is_hcu                        只有 HCU 的 legacy CP 有这套融合
+        #     ③ use_prefill_cp                 本批是 prefill 且开了 CP
+        #     ④ not cp_v2_active               HCU 恒真（enable_cp_v2() 对 HCU 是 False）
+        #     ⑤ is_dsa_prefill_cp_round_robin_split()  interleave 切法（隔 cp_size 取 1）
+        #     ⑥ is_extend_without_speculative()       带投机的 extend 不算
+        #     ⑦ _can_defer_mhc_repeat_cp_split  —— 关键：要求"能证明无需 pad"
+        #          · hidden 是 2D、非空、hc_mult>0、cp_size>1、rank 合法
+        #          · num_tokens % cp_size == 0（否则切不匀，得 pad，就不融合）
+        #          · sum(extend_seq_lens_cpu) == num_tokens（CPU 元数据自洽，
+        #            不需要读设备值）
+        #          · _original_num_tokens 为空或等于 num_tokens（没被 pad 过）
+        #          · input_ids / positions / out_cache_loc 的行数都 == num_tokens
+        # ==================================================================
         if self.pp_group.is_first_rank:
+            # 首 stage：把 token id 变成 hidden。
+            #   两条输入路径：常规 embed_tokens；或调用方直接给 input_embeds
+            #   （embedding 模型 / 多模态特征已算好，跳过词表）。
             if input_embeds is None:
                 hidden_states = self.embed_tokens(input_ids)
             else:
                 hidden_states = input_embeds
+            # 接下来把 2D hidden 变成 mHC 需要的 3D（hc_mult 条残差流）。
+            #   默认 `hc_broadcast` 直接复制 hc_mult 份；
+            #   但 HCU legacy CP 下可以【推迟复制】到切完 token 之后
+            #   （省掉"先造 4 份再扔掉 7/8"的浪费）—— 七道门见上面那段长注释。
             if (
                 _FUSE_MHC_REPEAT_CP_SPLIT
                 and _is_hcu
@@ -4685,6 +5938,124 @@ class DeepseekV4Model(nn.Module):
                     hidden_states.shape[0], self.hc_mult, self.hidden_size
                 )
 
+        # 【块 2】构造 input_ids_global。
+        #
+        # ==================================================================
+        # 前置背景：MoE 到底在算什么（不了解 MoEGate 时先读这段）
+        # ==================================================================
+        # ① 位置：mHC pre → attention → mHC post → 【MoE】→ mHC post
+        #    MoE 就是替代 dense FFN 的那一层。
+        #
+        # ② 五步（每 token 独立）：
+        #      gate 打分   logits = x @ W_gateᵀ                 → [T, 384]
+        #      加偏置      logits += e_score_correction_bias     (384,)
+        #      打分函数    sqrtsoftplus(logits)                 ← 逐专家独立变换
+        #                  （不用 softmax：避免专家之间抢同一个归一化分母）
+        #      top-k       每 token 选 6 个专家 → (expert_id[6], weight[6])
+        #                  weight 再乘 routed_scaling_factor = 1.5
+        #      分发+计算+合并
+        #                  6 份输入分别送进对应专家的 MLP（mxfp4 / SwiGLU clamp 10），
+        #                  输出按 weight 加权求和 → [T, 5120]
+        #      共享专家    1 个，所有 token 都过，输出直接相加
+        #
+        # ③ MoEGate 只有两张表，没有别的：
+        #      weight (384, 5120)          每个专家一个"打分向量"；
+        #                                  ★【每个 rank 全量复制】——因为每个 rank
+        #                                  都要给所有 token 打分，才知道哪些 token
+        #                                  选了自己的专家（专家本身是按号分片的）
+        #      e_score_correction_bias (384,)
+        #                                  noaux_tc 的负载均衡补偿，推理时加到 logits
+        #   参数极小（≈2M ≈ 4MB），所以复制它几乎不占显存。
+        #
+        # ④ 分发形态二选一（本文件下面两节有详细对照）：
+        #      TP-MoE（无 a2a）：拼成全量行 → 每 rank 算全量 gate → 只算本地专家
+        #                        → all_reduce 求和
+        #      EP + a2a（deepep）：gate 只算本地行 → dispatch 搬 token → 算 → combine
+        #
+        # ==================================================================
+        # 回到本块：为什么需要"全局 token id"
+        # ==================================================================
+        #   注意力-DP 且 MoE 不走 a2a 时，各 rank 只有局部 token，但 MoE 路由与 engram
+        #   哈希需要全局 token id → 跨 DP 组做一次 replicate gather。
+        #   用 replicate 而不是 sum：attn_tp>1 时同一 id 会被重复持有，求和会重复累加。
+        #
+        # ==================================================================
+        # 逐层拆开看这一步
+        # ==================================================================
+        # 【为什么要"全局 id"】
+        #   两个消费者都按【token id】做决策，而不是按 hidden 做决策：
+        #     · hash 路由（engram）：gate 直接拿 token id 算专家集合
+        #         （mega_moe: topk_kwargs = {"input_ids": input_ids_global}
+        #           if moe.is_hash else {}）
+        #     · 层内 MoE（仅当 attn_dp>1 且无 A2A，见 _run_moe_ffn_dp_sync 的
+        #       _use_tp_moe_gather）
+        #
+        # ==============================================================
+        # 无 A2A（TP-MoE）时 MoE 的四步
+        # ==============================================================
+        #   前提：attention 按 DP 切成 M_local 行/rank；
+        #         专家按【专家号】分片（rank r 只有 1/tp 的专家）；
+        #         gate 权重是【复制的】（MoEGate.weight 是 (E, H) 全量参数）。
+        #
+        #   ① dp_gather_replicate：把 hidden 拼成 M_global 行
+        #        本 rank 的 local 行落在全局 buffer 的 [start_r, start_r+M_local)
+        #   ② gate 在【全量】行上算 logits + top-k
+        #        —— 这是唯一的真冗余：M_global × E，每 rank 一遍
+        #   ③ fused_experts 只算"本地专家被选中"的 (token, expert) 对，
+        #        非本地专家由 expert_map = -1 直接 skip
+        #        ⇒ 专家 FLOPs ≈ M_global × k / tp，【不冗余】
+        #   ④ post_experts_all_reduce：各 rank 的 partial 求和
+        #        —— 一个 token 的 k 个专家分散在不同 rank，必须 SUM
+        #
+        #   ⇒ 所以 ② 的 topk 是"全量行"的，ids 也必须按同一套槽位拼成
+        #     M_global：global_ids[i] 对应第 i 个槽位那个 token。
+        #     本 rank 只有 M_local 个 id，不拼就会查到别的 token（或越界）。
+        #     这就是"槽位 → id 一一对应"的含义，也是本块要 gather 的原因。
+        #
+        # ==============================================================
+        # 对照：有 A2A（deepep）时把 token 搬到专家那里
+        # ==============================================================
+        #   ① gate 只在【本地】M_local 行上算（不冗余）
+        #   ② dispatch 把 k×M_local 行发给对应专家所在的 rank
+        #   ③ 专家 FLOPs 仍 ≈ M_global×k/tp（与上面第 ③ 步相同）
+        #   ④ combine 把结果发回源 rank 累加
+        #
+        #   差别不在专家计算量，只在：
+        #     · gate 范围：M_global 行（每 rank 全算一遍） vs M_local 行
+        #     · 数据形态：全量 all-gather（M_global 行常驻） vs 按需 all-to-all
+        #   ⇒ 路由只针对本地 token，所以【本地 input_ids 就够】，
+        #     不需要全局 id 表 —— 这就是本块第二个条件的来源。
+        #
+        # 【为什么只在 attn_dp>1 且没有 A2A 时才做】
+        #   · attn_dp_size == 1：本 rank 的 input_ids 就是它要路由的全部 token，
+        #     不需要跨组拼（本部署 tp8cp8dp1 → attn_dp 为 1，不做）
+        #   · 有 A2A（deepep）：token 在 dispatch 时按专家流动，路由用的是
+        #     dispatch 之后的本地 id，同样不需要"全局 id 表"
+        #   两个条件都成立时，才是"注意力按 DP 切、MoE 不搬 token"的组合，
+        #   这时才必须显式 gather。
+        #
+        # 【为什么是 replicate 而不是 partial/sum】
+        #   dp_gather 的 all-reduce 实现是"零填充 → 各 rank 写自己那段 → SUM"。
+        #   is_partial=False（replicate）时只有 attn_tp_rank==0 且 attn_cp_rank==0
+        #   的 rank 写，其余留 0 → SUM 出来就是原值；
+        #   若用 partial（所有 rank 都写），attn_tp>1 时同一 id 被写 tp_size 份，
+        #   SUM 后 id 被放大 tp_size 倍 —— 路由立刻错。
+        #
+        # 【为什么要 .clone()】
+        #   all_gather 分支里有 `local_tokens.fill_(0)`（非 partial 且
+        #   attn_tp_rank != 0 时把本地输入原地清零）。input_ids 是 forward_batch
+        #   里共享的张量，被清零会污染后续所有使用者 → 先拷贝一份再传进去。
+        #
+        # 【形状为什么是 (global_dp_buffer_len, 1)】
+        #   dp_gather 是面向二维 (rows, hidden) 的通用接口（也用于 hidden_states），
+        #   所以把 id 当成 hidden=1 的二维张量；squeeze(-1) 再还原成一维。
+        #
+        # 【你们的实际路径】
+        #   deepep 存在 → 第二条件不成立 → 走 else：
+        #       input_ids_global = getattr(forward_batch, "input_ids_global", input_ids)
+        #   ForwardBatch 里并没有这个字段（只有 CP v2 的 cp_shard_model_inputs 会
+        #   动态设置它），所以取到的就是 input_ids 本身 —— 零 gather、零拷贝。
+        # ==================================================================
         if get_parallel().attn_dp_size > 1 and get_moe_a2a_backend().is_none():
             input_ids_global = torch.empty(
                 (get_global_dp_buffer_len(), 1),
@@ -4701,6 +6072,33 @@ class DeepseekV4Model(nn.Module):
         else:
             input_ids_global = getattr(forward_batch, "input_ids_global", input_ids)
 
+        # 【NPU 专属：把注意力元数据切成"本 rank 视角"】
+        #   ★ HCU / CUDA 上整段跳过（_is_npu 为 False），只有 get_attn_backend() 一次取用。
+        #
+        #   为什么 NPU 需要单独一步：NPU 走 legacy prefill CP 时，attention 的
+        #   Ascend 后端读的是【每 batch 一张表】（block_tables / swa_page_table /
+        #   kernel_metadata），而 CP 切分后本 rank 只该看自己那部分行，
+        #   所以要在进层循环之前把这些表按本 rank 的行集合重选一遍。
+        #
+        #   prepare_dsv4_cp_metadata 内部做的事（幂等，prepared 标志防重入）：
+        #     ① local_idx = strategy.local_q_indices(...)  本 rank 的行号
+        #        裁到 shard_bound（= attn_cp_metadata.total_seq_lens，
+        #        与 runner 切模型输入用的是同一个上界）
+        #     ② local_positions = global_positions[local_idx]
+        #        再用 pad_local_rows 补到 per_rank_actual_token（pad 行位置填 0）
+        #     ③ local_batch_ids = batch_ids[local_idx]（每行属于哪个请求，pad 填 0）
+        #     ④ 按 local_batch_ids 重选 block_tables / swa_page_table / c4/c128 表
+        #     ⑤ 重建 kernel 元数据：actual_seq_lengths_q / q_pa / kv、max_seqlen_q=1
+        #        其中 seqused_kv = local_positions+1（有效行）、1（pad 行）
+        #     ⑥ 把原来的整批字段存进 dsv4_cp_full_fields，
+        #        供 use_dsv4_cp_full_metadata 临时切回（共享专家等需要全量表的地方）
+        #     ⑦ 记下 dsv4_cp_global_positions / dsv4_cp_local_positions / prepared
+        #
+        #   下面这段 if 只做一件事：把 batch 级的 positions 同步成本 rank 的局部版本。
+        #     守卫 conditions 是"长度必须相等"——只有调用方传进来的 positions
+        #     已经是本 rank 的行集合时才覆盖；若 lengths 不同（legacy 路径下
+        #     positions 此刻仍是整批），就不动它，交给块 ② 的
+        #     cp_split_and_rebuild_position 统一切分。
         attn_backend = get_attn_backend()
         if _is_npu and forward_batch.attn_cp_metadata is not None:
             attn_backend.prepare_dsv4_cp_metadata(forward_batch)
@@ -4713,6 +6111,88 @@ class DeepseekV4Model(nn.Module):
 
         # PD disaggregation drives the capture set per batch; fall back to the
         # model-level set for the non-disaggregated path.
+        # 【块 3】确定 DSpark 捕获集合。
+        #
+        # ==================================================================
+        # "捕获集合"= 哪几层 target 的中间表示要存下来，交给 draft 用
+        # ==================================================================
+        # 背景：DSpark 的 draft 不自带编码器，它是"寄生"在 target 上的 ——
+        #   不重跑 target 层，而是直接拿 target 若干层的 hidden 当自己的上下文。
+        #   所以必须先决定"借哪几层"，这就是捕获集合。
+        #
+        # 两个来源（batch 优先）：
+        #   ① forward_batch.pd_hidden_capture_layer_ids
+        #        PD 分离时由 D 侧决定（按请求存在 pd_hidden_state(req).capture_layer_ids，
+        #        再由 get_pd_hidden_capture_layer_ids 汇总）。同一个 P 可能服务
+        #        多个不同 draft 的 D，所以集合是【按批】的。
+        #
+        #      ★ "发给哪个 D、要哪几层"其实在【请求级】就定好了，不是组批时决定的：
+        #        时序：
+        #          a) router 选路 → D 侧发起 bootstrap，zmq 发 TransferInfo，
+        #             其中 spec_metadata["pd_hidden"] 携带 dspark_meta
+        #             （target_layer_ids / pp_slices / hidden_len /
+        #               streaming_hidden ...）
+        #          b) P 侧 mooncake 的 bootstrap_thread 收齐【全部 D rank】的
+        #             TransferInfo 后，把它存进 req_to_pd_hidden_meta[bootstrap_room]
+        #             （bootstrap_room 是请求级握手号）
+        #          c) P 侧调度：_finalize_pd_hidden_bootstrap 按【本 PP rank】
+        #             从 pp_slices 取出该 rank 负责的 local_layer_ids，
+        #             写进 pd_hidden_state(req).capture_layer_ids
+        #          d) 组批：get_pd_hidden_capture_layer_ids(batch.reqs) 把它
+        #             提升成【批级】，供本函数使用
+        #        注意 d) 只取"第一个非空"的值、不校验批内一致性 ——
+        #        依赖"同一 P 上的 D 使用同一份 draft 配置"这个部署前提。
+        #   ② self.dspark_layers_to_capture
+        #        非 PD 路径的模型级配置：来自 spec_aux_config.dflash_target_layer_ids，
+        #        经 set_dspark_layers_to_capture 过滤成
+        #        "落在本 PP stage [start_layer, end_layer) 内的层号"。
+        #
+        # 捕获什么（见块 9）：每个命中层的【注意力输入】state.residual
+        #   （combine/pre 之后、attention 之前），再按 hc_mult 通道取 mean。
+        #   不是层输出 —— 这一点和 eager 路径（取 hc_post 之后）不同。
+        #
+        # 存到哪：dspark_aux_hidden_states（PP=1 时是 AuxHiddenStatePacker，
+        #   按固定层数预分配；PP>1 时是 list，交给 PP 通道转发）；
+        #   PD 分离时随 KV 一起发给 D 侧。
+        #
+        # 四个连带影响（都能在别处对上），逐条说清"为什么"：
+        #
+        #  ① 禁用 TBO：run_tbo = self._can_run_tbo(forward_batch) and not capture_dspark
+        #     ★ 这一条是【upstream 原有】，不是 HCU 改的：
+        #         · v0.5.18（/data1/code/github/sglang，无注释的干净上游）已有同一行
+        #           而那个版本里连 _forward_layers_hc_pre_from_prev 都还不存在，
+        #           说明"有捕获就不跑 TBO"早于 V4.1 层路径出现；
+        #         · v0.5.18 / v0.5.22 的 _forward_layers_tbo 里 capture_dspark
+        #           出现次数都是 0（TBO 路径从未实现捕获）。
+        #     ★ 这是【实现层面】的互斥，不是语义上不可能：
+        #       TBO 走的是另一条路径 _forward_layers_tbo（operations_strategy 的
+        #       op 图），那里【完全没有捕获代码】—— 它不做 eager 的逐层循环，
+        #       自然就没有"在本层注意力之前取 state.residual"这个钩子。
+        #       若不禁用，TBO 会被选中、捕获代码不执行 ⇒ dspark_aux_hidden_states
+        #       是空的/缺层，D 侧 draft 直接拿到错的东西。
+        #     ★ 而且 DSPARK 部署下这个禁用是【恒生效】的：
+        #       spec_aux_hidden_state 里 DSPARK 分支无条件设
+        #       config.dflash_use_aux_hidden_state = True，
+        #       于是 set_dspark_layers_to_capture 一定会被调用、dspark_layers_to_capture
+        #       非空（空列表会直接 ValueError），所以每批 prefill 都 capture_dspark=True。
+        #       ⇒ 即使加了 --enable-two-batch-overlap，DSpark 也永远不会真的跑 TBO。
+        #
+        #  ② 尾段要先取行：捕获层若在 late_layer_start 之前，那时还在跑全量行，
+        #     而晚层/尾段只算每请求最后 128 行；捕获的 hidden 最终要与尾段的
+        #     KV / 行序配套给 draft 用，所以先 tail.rows(aux) 对齐行集合，
+        #     否则形状对不上（而且行序不同 = 对应到错的 token）。
+        #
+        #  ③ mid-chunk 要在循环外补齐（块 13）：层循环只跑 [start_layer, end_layer)，
+        #     mid-chunk 时 end_layer 被截断到 late_layer_start；而捕获列表的长度
+        #     由 AuxHiddenStatePacker(len(集合)) 在开头就固定了。若不补，
+        #     draft 侧按"应有 N 层"去读就会缺层/错位，所以用当前 residual 补上
+        #     （这些行在后续任何读它们的地方之前，语义上仍是合法的填充）。
+        #
+        #  ④ 与 bounded replay 的护栏：_check_late_layer_tail_readers 里，
+        #     CaptureHiddenMode.FULL 且【不是】DSpark 捕获 → 直接拒绝。
+        #     因为 FULL 要"所有 prompt 行"的 hidden，而晚层只算了尾行，
+        #     那些行根本没被计算出来；DSpark 捕获被豁免，因为它只要集合内
+        #     那几层、而且已经按 tail 取过行。
         dspark_layers_to_capture = getattr(
             forward_batch, "pd_hidden_capture_layer_ids", None
         )
@@ -4724,6 +6204,38 @@ class DeepseekV4Model(nn.Module):
         )
         # Under CP-v2 the body returns rank-local hidden/aux rows; the CP runner
         # gathers them and finishes through DeepseekV4ForCausalLM.logits_from_body_output.
+        #
+        # ==================================================================
+        # 「收集器」二选一：打包器（预分配） vs 普通 list
+        # ==================================================================
+        # 后面每命中一个捕获层就要 .append(一份 mean 后的 hidden)，共 K 份
+        # （K = len(dspark_layers_to_capture)，已按 PP stage 过滤）。
+        # 两种容器都能接 append，但内存行为不同：
+        #
+        #   ① AuxHiddenStatePacker(K)  ← capture_dspark 且 PP 单 stage 时
+        #        首次 append 时按 [tokens, K*hidden] 一次性开好缓冲，
+        #        之后每份直接写进 [..., idx*hidden : (idx+1)*hidden]，
+        #        不产生中间 list，也不需要最后的 torch.cat。
+        #        finalize() 直接返回这块缓冲（零拷贝），
+        #        并断言 _idx == K —— "少捕获一层"会在这里当场报错。
+        #
+        #   ② list(incoming_pd_aux_hidden_states)  ← 其余情况
+        #        PP > 1：前面 stage 已经把自己的特征经 IPC 传过来了，
+        #                本 stage 只往后 append 自己那几层（见块 8 按
+        #                pd_aux_hidden_states_{idx} 逐个转发）。
+        #                此时 K 是"本 stage 的层数"，与全局 K 不同，
+        #                所以不能用打包器（它的 num_captures 是固定语义）。
+        #        未开捕获：空 list，后面根本不会 append，零开销。
+        #
+        # ★ 为什么不用打包器就不能省那次 cat：
+        #     list 路径最终要在块 7 之后 torch.cat(K 份) → 瞬时有 2×K×hidden
+        #     的 HBM 峰值；打包器把这一步摊到每次 append 上，峰值只有 1×。
+        #
+        # ★ 为什么条件里要 pp_world == 1：
+        #     set_dspark_layers_to_capture 会把 layer_ids 过滤成"落在本 PP
+        #     stage 内"的那些，所以 PP>1 时每个 stage 的 K 是本地的；
+        #     打包器的 fixed num_captures 语义要求"一次 forward 收齐全部
+        #     K 层"，只有单 stage 才成立。
         use_packed_pd_aux = capture_dspark and self.pp_group.world_size == 1
         pd_aux_hidden_states: AuxHiddenStateAccumulator = (
             AuxHiddenStatePacker(len(dspark_layers_to_capture))
@@ -4733,9 +6245,46 @@ class DeepseekV4Model(nn.Module):
         # DSpark aux capture needs the per-layer eager loop (TBO's overlapped
         # execution cannot expose per-layer completed hidden states), so skip
         # TBO when capturing -- a perf-only downgrade, not a correctness one.
+        # 【块 4】TBO 判定。TBO 会先按 batch 分区、再切 CP，因此与块 5 的分支顺序耦合：
+        #   走 TBO 时 hidden / positions 的形状假设与 eager 路径不同。
+        #
+        # ── deferred_mhc_input 的两个出口（差别只有一处：切行在复制前还是后）──
+        #   出口 A（not run_tbo）：
+        #     x[cp_rank::cp_size].unsqueeze(1).repeat(1, hc_mult, 1)
+        #       先切行 → 只复制 T/cp 行 → 产出 [T/cp, hc_mult, H]
+        #       ★ 这就是"省 3.5 份复制"的优化：hc_mult=4、cp=8 时，
+        #         原先是复制 4T 行再扔掉 7/8（白做 3.5T 行），现在是 0.5T 行。
+        #       并置 mhc_cp_split_done=True，让下面的 CP 切分跳过 hidden
+        #       （positions / input_ids 仍要切，它们没有 3D 展开的问题）。
+        #   出口 B（run_tbo）：
+        #       x.unsqueeze(1).repeat(1, hc_mult, 1)
+        #       先复制全行 → 产出 [T, hc_mult, H]，切行留给 TBO 内部。
+        #
+        # ── 为什么 TBO 下不能融合 ─────────────────────────────────────
+        #   TBO 按【完整 batch 的行】把批切成 children
+        #   （依据 tbo_split_seq_index / tbo_children，索引按全 batch 算）；
+        #   若父批先把 7/8 行切掉，children 的分区索引全部落空（形状与请求
+        #   边界都会错）。所以必须先保留全行。
+        #   也因此出口 B 【不置】 mhc_cp_split_done —— 因为下面整段 CP 切分
+        #   被 `if use_prefill_cp and not run_tbo` 跳过，TBO 自己处理切分。
+        #   两个分支是同一个判断的两面，不是重复逻辑。
+        #
+        # ── 可达性（V4.1）─────────────────────────────────────────────
+        #   · is_tbo_enabled() 恒 False：V4.1 的 validation 明确禁止
+        #     --enable-two-batch-overlap（配置了就启动失败）；
+        #   · capture_dspark 时也强制关 TBO（重叠执行无法暴露 per-layer 的
+        #     completed hidden，见上面英文注释）。
+        #   ⇒ run_tbo 恒 False，出口 B 当前【不可达】，是为 TBO 预留的退路。
+        #
+        #   隐患：_can_run_tbo 里 `not is_cp_active(fb)` 在 HCU 上拦不住
+        #   legacy CP（enable_cp_v2() 对 HCU 恒 False → is_cp_active 恒 False）。
+        #   若将来放开 TBO，这条组合没被验证过：会走出口 B（全行）并跳过
+        #   CP 切分，而 attention 仍按 t % cp_size 取行。
         run_tbo = self._can_run_tbo(forward_batch) and not capture_dspark
         if deferred_mhc_input is not None:
             if not run_tbo:
+                # 出口 A：取行 + 复制通道一步完成（LightOp 有融合 kernel
+                # mhc_repeat_cp_sglang，否则回退 torch 的切片 + repeat）。
                 hidden_states = _repeat_mhc_input_on_cp_rank(
                     deferred_mhc_input,
                     self.hc_mult,
@@ -4744,11 +6293,67 @@ class DeepseekV4Model(nn.Module):
                 )
                 mhc_cp_split_done = True
             else:
+                # 出口 B：先展开成全行，切行交给 TBO 内部。
                 # TBO partitions full rows into children before their CP split.
                 hidden_states = deferred_mhc_input.unsqueeze(1).repeat(
                     1, self.hc_mult, 1
                 )
             deferred_mhc_input = None
+            # 用完即清：防止块 5 或后续分支把它当"还没处理"再处理一次，
+            #   也顺带释放对那块 2D hidden 的引用。
+        # ------------------------------------------------------------------
+        # ② Prefill CP 切分（本函数只切"计算输入"，不切 KV 存储）
+        #
+        #   HCU 现状：cp_v2_active == False（enable_cp_v2() 对 HCU 恒 False），
+        #   走下面的 legacy 分支 —— 在"数据准备层"按 round-robin 把 token
+        #   分给各 CP rank，元数据写入 forward_batch.attn_cp_metadata。
+        #
+        #   为什么不能在策略层再切一次：is_cp_active() 对 HCU 返回 False，
+        #   否则模型层会二次切分，而 attention backend 读的仍是 legacy 元数据，
+        #   token↔rank 映射会错位（shards the model inputs a second time）。
+        #
+        #   注意：切 token ≠ 切 KV。非 LayerSplit 时每个 rank 仍持有整段序列
+        #   的 KV 副本；省 KV 显存的是 LayerSplit，不是 CP。
+        #
+        # ── 这里到底切了什么（三个调用逐个看）────────────────────────────
+        #   ① hidden_states = cp_split_and_rebuild_data(fb, hidden)
+        #        按 token 行做 round-robin：第 i 行 → rank (i % cp_size)。
+        #        内部 dsa_cp_round_robin_split_data 有两套实现：
+        #          · 行数能被 cp_size 整除 → view(-1, cp, ...)[:, rank]
+        #            这是一个【视图】（stride 非连续，必要时再 clone）
+        #          · 除不尽               → arange(rank, n, cp) 做 gather
+        #        只在 is_first_rank 时做（PP 场景下 hidden 由前一段 stage 负责）
+        #
+        #   ② positions = cp_split_and_rebuild_position(fb, positions)
+        #        同一套规则，作用在 positions 上。★ 必须与 ① 用同一条规则，
+        #        否则 RoPE 相位与 hidden 的行对不上（症状：结果全错但不报错）
+        #
+        #   ③ input_ids = cp_round_robin_input_ids(input_ids)
+        #        ★ 这条规则和 ①② 不同，取决于 MoE 是否走 A2A：
+        #          · 有 A2A（deepep）  → input_ids[rank::cp]   与 ① 同规则，
+        #                                长度 N/cp（rank-local）
+        #          · 无 A2A（TP-MoE）  → reshape(-1,cp).T.flatten()
+        #                                长度仍是 N，但行序变成 rank-major
+        #                                [0,8,16,…,1,9,17,…]
+        #        为什么无 A2A 时要保留全量：因为 MoE 阶段 hidden 会被
+        #        attn_cp_interleave_gather 拼回全量（rank 序拼接），
+        #        input_ids 必须提前排成那个顺序，路由才对得上。
+        #        这也解释了为什么"CP + bounded replay"要求 A2A：尾段按
+        #        t % cp_size 选行，前提是"本 rank 只有自己那 1/cp 行"。
+        #
+        # ── 那"切 KV 存储"发生在哪 ────────────────────────────────────
+        #   在 LayerSplit（cp_cache_layer_split 包），而且切的是【层】不是 token：
+        #     · 每个 CP rank 只持久化连续一段层的 KV（约 1/8 显存）
+        #     · 写：压缩器先把全序列 all-gather 回全局序
+        #       （cp_materialize_global_token_order），所以本 rank 手里有
+        #       完整行，能给自己 owned 的层写【全量行】；
+        #       非 owned 层的 set_* 直接早退（set_swa_key_buffer 里
+        #       `if not self._owns_swa_layer_id(layer_id): return`）
+        #     · 读：非 owned 层由 owner 把并集页 compact 成 staging 再广播
+        #     · 不开 LS：每个 rank 写一份全量副本（8 卡 = 8 份）
+        #   ⇒ CP（token 维，省算力）与 LS（层维，省显存）是两个正交维度，
+        #     本函数只碰前者，一行都不动 KV 池。
+        # ------------------------------------------------------------------
         if use_prefill_cp and not run_tbo:
             if cp_v2_active:
                 # Generic CP already shards model inputs in the runner.
@@ -4760,6 +6365,15 @@ class DeepseekV4Model(nn.Module):
                     )
                 positions = cp_split_and_rebuild_position(forward_batch, positions)
                 input_ids = cp_round_robin_input_ids(input_ids)
+            # 切完行之后 ids 必须跟着换——它们和 hidden 是【成对】消费的。
+            #   块 2 建 input_ids_global 时 input_ids 还是【切分前】的整批；
+            #   这里它已被 cp_round_robin_input_ids 重绑成
+            #   （有 a2a：rank-local 子集 / 无 a2a：全量 rank-major 重排），
+            #   不跟着换就等于"旧行序的 id 配新行序的 hidden"，
+            #   hash 路由按行查 id 时整体错位。
+            #   无 a2a 时这一步尤其重要：重排后的顺序恰好等于
+            #   attn_cp_interleave_gather 拼回全量后的行序，
+            #   所以这里拿到的正是 MoE 需要的"全局 id"。
             input_ids_global = input_ids
 
         # Reset Compressor's per-step freqs_cis cache from any previous step.
@@ -4785,6 +6399,17 @@ class DeepseekV4Model(nn.Module):
 
         last_pre = None
         tail = None
+        # 【块 5】层循环三选一（由模型配置决定，不是运行时开关）：
+        #   · hc_pre_from_prev_sublayer：跨子层复用的 mHC 方案（不支持 TBO）
+        #       ★ V4.1 Flash 恒走这条：DeepseekV41Config 写死该字段为 True。
+        #         实际执行体是 _forward_layers_hc_pre_from_prev →
+        #         DecoderLayer.forward_hc_pre_from_prev。
+        #   · run_tbo                  ：two-batch-overlap，逐层自包含、无跨层融合
+        #       仅 V4 Pro 等 hc_pre_from_prev_sublayer=False 的配置可达。
+        #   · 否则                      ：常规 eager 循环（含跨层 mHC 融合）
+        #       调 DecoderLayer.forward，V4 Pro 走这条。
+        #   注意三个分支并不都调用 DecoderLayer.forward：V4.1 走的是另一个方法，
+        #   所以读 V4.1 代码时不要顺着 forward 往下追。
         if self.hc_pre_from_prev_sublayer:
             assert not run_tbo, "two-batch overlap is not wired for this hc scheme"
             hidden_states, last_pre, tail = self._forward_layers_hc_pre_from_prev(
@@ -4797,6 +6422,9 @@ class DeepseekV4Model(nn.Module):
                 pd_aux_hidden_states,
                 dspark_layers_to_capture,
             )
+        # 【块 5'】TBO 路径：层内自包含，不做跨层 mHC 融合，所以没有尾部的 hc_post。
+        #   对 V4.1 不可达：第一条分支已被配置选中，而它 assert not run_tbo，
+        #   即"V4.1 + TBO"是一个未接线的组合（开了会直接断言失败）。
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
             # disabled here (each layer self-contained), so no trailing hc_post.
@@ -4809,9 +6437,35 @@ class DeepseekV4Model(nn.Module):
             use_fused = self.use_fused_mhc_post_pre
             prev_residual, prev_post, prev_comb = None, None, None
             last_layer = None
+            # ----------------------------------------------------------
+            # ⑤ 正常层循环：每层进入 DeepseekV4DecoderLayer.forward
+            #    → MQALayer.forward（注意力 + KV 读写）
+            #    → MoE / dense MLP
+            #
+            #    这里看不到 LayerSplit 的判断，因为 LS 完全封装在 KV 池里：
+            #    池子只给自己拥有的层分配 buffer，读非 owned 层时走
+            #    staging + 广播（见 cp_cache_layer_split/deepseek_v4_pool.py）。
+            #    本循环对 LS 是透明的。
+            #
+            #    DSpark 的捕获也在这里（仅 eager 路径）：命中的层把 hc_post
+            #    之后的 hidden 取 mean 存进 pd_aux_hidden_states。
+            #    ★ V4.1 不走这条循环，它的捕获点是"目标层的注意力输入"
+            #      （见 _forward_layers_hc_pre_from_prev 的块 9）。
+            # ----------------------------------------------------------
+            # 【层循环】注意三件事：
+            #   ① 范围是 [start_layer, end_layer) —— 这是 **PP stage** 的区间，
+            #      与 LayerSplit 无关：LS 下每个 rank 仍然跑完整 40 层
+            #      （LS 只决定 KV 存在谁的显存里，见 pool 的 owner 判定），
+            #      所以"跑几层"由 PP 决定，"KV 谁写/从谁读"由 LS 决定。
+            #   ② prev_residual / prev_post / prev_comb 是【上一层返回】的 mHC 系数，
+            #      本层用它做"错位的 pre"（hc_pre_from_prev）——这是 V4.1 mHC 的关键改动。
+            #   ③ 每层的 KV 写、LS prefetch、attention 读 staging 全在 layer() 内部，
+            #      本函数只负责把 positions / forward_batch 正确传下去。
             for i in range(self.start_layer, self.end_layer):
                 layer = self.layers[i]
                 last_layer = layer
+                # prefill 图（TC_PIECEWISE）里没有 per-layer 边界，不能按层切记录器；
+                # 其它情况每层切换一次专家分布记录的作用域。
                 ctx = (
                     nullcontext()
                     if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
@@ -4828,6 +6482,10 @@ class DeepseekV4Model(nn.Module):
                         prev_post=prev_post,
                         prev_comb=prev_comb,
                     )
+                # DSpark aux 捕获：这些层的 hidden 要留给草稿模型做输入。
+                #   取 mean(dim=1) 把 hc_mult 条残差流压成 1 条（2D），
+                #   但必须取"完成态"——所以 use_fused 时当场补一次 hc_post，
+                #   否则拿到的是残差合流前的中间值。
                 if capture_dspark and i in dspark_layers_to_capture:
                     if use_fused:
                         completed = layer.hc_post(
@@ -4838,6 +6496,8 @@ class DeepseekV4Model(nn.Module):
                     captured_hidden = completed.mean(dim=1)
                     pd_aux_hidden_states.append(captured_hidden)
                     local_dspark_aux_hidden_states.append(captured_hidden)
+            # 融合模式下最后一层的 hc_post 留到循环外做（避免在循环里多一次分支）；
+            # 非融合路径的每层 hc_post 已经在 layer() 内部完成。
             if use_fused and last_layer is not None:
                 hidden_states = last_layer.hc_post(
                     hidden_states, prev_residual, prev_post, prev_comb
@@ -4846,6 +6506,9 @@ class DeepseekV4Model(nn.Module):
         # CP all-gather only on the last PP rank; PP IPC carries CP-split tensors.
         # CP v2 partitions the output per rank, so it needs no output re-gather,
         # and TBO never applied the CP split in the first place.
+        # 【块 6】输出是否需要 CP all-gather。
+        #   只有"legacy CP + 非 TBO + 最后一个 PP stage"才需要：
+        #   策略 CP（cp_v2）的输出本就按 rank 分区，TBO 则从未切分过。
         cp_gather_output = (
             use_prefill_cp
             and not cp_v2_active
@@ -4864,19 +6527,33 @@ class DeepseekV4Model(nn.Module):
         ):
             pd_aux_hidden_states = local_dspark_aux_hidden_states
 
+        # 【块 7】DSpark aux 打包：把逐层捕获的 hidden 拼成 draft 可消费的形式。
+        #   打包与转发是两件事——PP 多 stage 时每个 stage 只投影自己的捕获特征。
         if isinstance(pd_aux_hidden_states, AuxHiddenStatePacker):
             pd_aux_hidden = pd_aux_hidden_states.finalize()
         else:
             pd_aux_hidden = pd_aux_hidden_states
 
+        # 【块 8】非最后 stage：把 hidden 与 aux 经 PP 通道转发出去。
+        #   3D mHC 张量必须 flatten 成 2D 才能过 IPC，接收侧在块 1 再 unflatten。
         if not self.pp_group.is_last_rank:
             # Flatten 3D mHC tensor for PP IPC.
+            # 【PP 转发】把本 stage 的输出塞进 PPProxyTensors 传给下游 stage。
+            #   PP 只切层、不切 token：这里传的就是[本 rank 的 token 行]，
+            #   CP 的切分在 ② 已经做完，下游 stage 收到的是同一批行。
             proxy_tensors = {"hidden_states": hidden_states.flatten(1)}
+            # 3D mHC（[T, hc_mult, H]）在 IPC 上必须压成 2D（[T, hc_mult*H]）；
+            # 下游 stage 再 view 回来（见块 1 的 unflatten）。
             if capture_dspark:
                 for idx, aux_hidden in enumerate(pd_aux_hidden_states):
                     proxy_tensors[f"pd_aux_hidden_states_{idx}"] = (
                         aux_hidden.flatten(1) if aux_hidden.ndim == 3 else aux_hidden
                     )
+                # 两层 aux 的语义不同：
+                #   pd_aux_hidden_states_i —— DSpark 各 stage 要的输入（逐个 stage 一份）
+                #   dspark_aux_hidden_states —— 本 stage 自己捕获的、按特征维拼起来的
+                # 没有捕获到的时候要塞一个 [T, 0] 而不是省略 key，
+                # 否则下游按固定 key 列表取会 KeyError。
                 if local_dspark_aux_hidden_states:
                     proxy_tensors["dspark_aux_hidden_states"] = torch.cat(
                         local_dspark_aux_hidden_states, dim=-1
@@ -4887,6 +6564,37 @@ class DeepseekV4Model(nn.Module):
                     )
             return PPProxyTensors(proxy_tensors)
 
+        # 【块 9】最后一个 stage 的收尾：hc_head（把多通道合并）+ 最终归一化。
+        #   之后交给 ForCausalLM 出 logits；bounded replay 下这里的行数只是每请求尾行。
+        #
+        # ==================================================================
+        # 为什么要把 pre_hc_head 一起返回
+        # ==================================================================
+        # 它是什么：
+        #   此刻 hidden_states 还是 mHC 的【多通道残差】[tokens, hc_mult, hidden]，
+        #   flatten(1) 后是 [tokens, hc_mult*hidden] ——
+        #   这是 hc_head 合并（hc_combine）之前、也是最终 RMSNorm 之前的状态。
+        #
+        # 谁需要它、为什么不能用后面的 hidden_states：
+        #   output 侧有 CaptureHiddenMode（FULL / LAST，spec decode 与训练管线用）：
+        #   要的是"最后归一化之前"的残差，因为 draft（EAGLE/DFlash/DSpark）与
+        #   训练时见过的是这个分布；喂已 hc_combine + norm 的向量分布就不对了。
+        #   logits_processor 里的规则很明确：
+        #       若给了 hidden_states_before_norm，就【总是优先返回它】
+        #   （logits_processor._maybe_store：\"when hidden_states_before_norm is
+        #     provided, we always prefer to return it\"）。
+        #
+        # 三个连带处理（都在下面几十行里）：
+        #   ① CP：它是按行的，必须和 hidden_states 一起 gather（否则行序错位）
+        #   ② bounded replay：它是尾行子集，要用 _scatter_*_tail_rows 散回
+        #      完整 extend 布局 —— 下游按"每请求最后一行"取数
+        #   ③ DSpark 捕获开启时置 None：那时 aux hidden 取代它
+        #      （见 5481 行注释 \"replaces pre-HC states in logits_from_body_output\"）
+        #
+        # 返回值形态：
+        #   正常           → (hidden_states, pre_hc_head)
+        #   有 aux 捕获时  → ((hidden_states, pre_hc_head), aux_hidden)
+        # ==================================================================
         pre_hc_head = hidden_states.flatten(1)
         if self.hc_pre_from_prev_sublayer:
             from sglang.kernels.ops.layernorm.mhc import hc_combine
@@ -4901,6 +6609,10 @@ class DeepseekV4Model(nn.Module):
         hidden_states = self.norm(hidden_states)
         # HCU prefill CP left the decoder tail rank-local: gather it under its own
         # layout, which yields the tail rows in global order.
+        # 【块 10】legacy CP 的尾段 gather 特例。
+        #   晚层只算了本 rank 的尾行，各 rank 的尾行数与 padding 都不相同，
+        #   必须用"尾段自己的 cp_metadata"（而不是整批的）来 gather，
+        #   才能还原成全局尾序；用错元数据会导致行顺序错位。
         hcu_cp_tail = (
             cp_gather_output and tail is not None and tail.cp_metadata is not None
         )
@@ -4917,8 +6629,14 @@ class DeepseekV4Model(nn.Module):
             if _is_hcu and capture_dspark and self.dspark_layers_to_capture:
                 # set_dspark_layers_to_capture also enables logits aux capture,
                 # which replaces pre-HC states in logits_from_body_output.
+                # ↑ 开启 DSpark 捕获时，logits 走 aux hidden 而不是 pre-HC 状态，
+                #   所以这一份不用 gather（省一次 ~84MB 的全序列拷贝）。
                 pre_hc_head = None
             else:
+                # 非 DSpark：pre_hc_head 要参与 logits，必须 gather 成全序列
+                #   （logits processor 按全局行索引取数）。
+                #   HCU 上 gather_output 带 chunk_large_output=True，分块搬，
+                #   避免一次性申请 T×5120 的连续缓冲。
                 pre_hc_head = gather_output(
                     pre_hc_head, self.cp_size, forward_batch, stream
                 )
@@ -5494,6 +7212,10 @@ class DeepseekV4ForCausalLM(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> torch.Tensor:
+        # 【块 A】多模态入口：有图像时把 image token 换成 embedding。
+        #   之后本层以下的逻辑不区分文本/图像——图像行只是"特殊的 hidden"。
+        #   注意它会影响 engram 哈希与 MoE 路由（下面的 mask_fill 把图像 pad id
+        #   还原成 image_token_id）。
         if (
             self.supports_mm_embed
             and not forward_batch.forward_mode.is_decode()
@@ -5514,8 +7236,53 @@ class DeepseekV4ForCausalLM(nn.Module):
                 input_ids >= MM_PAD_SHIFT_VALUE, self.config.image_token_id
             )
 
+        # 【块 B】legacy CP 的元数据就在这里生成（模型层唯一一处）。
+        #   为什么不在模型主干里做：prefill CP 的元数据要基于"整批 token"构造，
+        #   而主干拿到的已经是本 rank 视角的 batch。
+        #   三个要点：
+        #     · can_dsa_cp_split 决定这一批能不能切（长度需可被 cp_size 整除）
+        #     · round-robin 切法下要 apply_cp_reindex 重排 core 元数据，
+        #       并重建 indexer 元数据（因为页表变了）
+        #     · 若开了 decoder bounded replay，尾段元数据是在切分前构造的，
+        #       必须用 convert_late_layer_tail_to_hcu_cp 转成 CP 布局；
+        #       不支持转换的后端直接报错，而不是静默用错布局
+        #
+        # ★ V4.1 是否走到本块？在 HCU + CP8 下答案是"走"，条件链如下：
+        #     1) not enable_cp_v2()
+        #        enable_cp_v2() = not (is_hcu() or is_npu() or is_musa())
+        #        → HCU 上返回 False → not False = True
+        #     2) self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
+        #        → attn_cp_size > 1；且 is_hip() 为真时只看 is_deepseek_v4()
+        #        → V4.1 的 config 在归一化时把 architectures 从
+        #          "DeepseekV41ForCausalLM" 改写成 "DeepseekV4ForCausalLM"
+        #          （configs/deepseek_v41.py: normalize_deepseek_v41_config）
+        #        → 命中 is_deepseek_v4 的架构白名单 → True
+        #     3) can_dsa_cp_split(len(input_ids), cp_size, True, forward_batch)
+        #        → 要求是 CP extend、且 sum(extend_seq_lens) >= cp_size；
+        #          round-robin 切法还要求 len(input_ids) % cp_size == 0（padding 保证）
+        #   注意 3) 的小批回退：短批（例如 warmup）不满足时，本块不生成
+        #   attn_cp_metadata，这一批就不切 token。但 LayerSplit 池仍然只持有
+        #   自己的层，所以 cp_cache_layer_split 的 helpers 里专门注明
+        #   "Even short extend/warmup batches without attn_cp_metadata still
+        #   read the layer-sharded cache"。
+        #
+        #   容易误判的地方：本块在 ForCausalLM.forward（进模型之前），
+        #   而"V4.1 走 _forward_layers_hc_pre_from_prev"指的是 Model.forward
+        #   内部的层循环。两者是同一次 forward 的两段，不是二选一。
         if not enable_cp_v2() and self.dsa_enable_prefill_cp:
             if can_dsa_cp_split(len(input_ids), self.cp_size, True, forward_batch):
+                # 【块 B-1】生成 CP 元数据对象。
+                #   ★ 注意 round-robin 模式下它返回的是一个【空对象】
+                #     （hcu_cp_utils.prepare_context_parallel_metadata 一进来就
+                #      `if is_dsa_prefill_cp_round_robin_split(): return ContextParallelMetadata()`）。
+                #   因为 round-robin 的归属规则自带：token t 归 rank t % cp_size，
+                #   不需要 per-request 的切分表。只有 zigzag（in-seq-split）才需要填内容。
+                #   这解释了为什么后面很多地方要判 `attn_cp_metadata.total_seq_lens` 为 0。
+                #
+                #   另一件关键事：
+                #   attn_backend.forward_metadata 是【进模型之前】由 runner 的
+                #   init_forward_metadata() 按【整批未切分】建好的。所以这一段不是
+                #   "新建元数据"，而是【就地改造】成"本 rank 视角"。顺序不能颠倒。
                 forward_batch.attn_cp_metadata = prepare_context_parallel_metadata(
                     len(input_ids),
                     self.cp_rank,
@@ -5523,16 +7290,135 @@ class DeepseekV4ForCausalLM(nn.Module):
                     forward_batch.seq_lens_cpu.tolist(),
                     extend_seqs_len=forward_batch.extend_seq_lens_cpu,
                 )
+                # 【块 B-2】round-robin 专用改造（HCU 生产走这条）。
+                #   下面四步有严格先后：
+                #     ① apply_cp_reindex      按 rank 步长切 per-token 字段
+                #     ② init_flashmla_related  按【切分后】的行数重建派生缓冲区
+                #     ③ 重建 indexer 元数据     压缩域页表要重新推导
+                #     ④ 转换尾段元数据         bounded replay 的 tail 也要按本 rank 行重算
+                #   ①② 顺序反了会让派生缓冲区按整批行数分配、却只被写 1/cp_size 行。
                 if is_dsa_prefill_cp_round_robin_split():
                     attn_backend = get_attn_backend()
                     metadata = attn_backend.forward_metadata
                     core_meta = metadata.core_attn_metadata
+                    # ① 就地切片：per-token 字段按 slice(rank, None, cp_size) 取行
+                    #     （seq_lens_casual / positions_casual / swa_page_indices /
+                    #       swa_topk_lengths / page_table）。
+                    #   而写 KV 的落点（*_out_loc）【故意不切】：压缩器要按全局 token 顺序
+                    #   写整段压缩状态（每个 rank 各写一份），切了就会写错位置。
                     core_meta.apply_cp_reindex()
+                    # ② 重建"稀疏 prefill"的工作区（派生缓冲区）。
+                    #
+                    #   【它解决什么问题】
+                    #   V4.1 的 prefill 不走 dense attention：每层先用 indexer 给每个
+                    #   query token 打 top-k（k = index_topk，512 或 1024），把选中的
+                    #   压缩页 + 自己的 SWA 窗口一起反量化汇聚到一块紧凑 bf16 workspace
+                    #   ((total_rows, 512))，再在这个 workspace 上跑 flash_mla_sparse_fwd。
+                    #   "这一行到底看哪 512 个位置"必须显式写下来 —— 这些表就是那份清单。
+                    #
+                    #   【涉及的基础设施】
+                    #   · sparse_page_indices (rows, index_topk) int32：每行一份合并索引
+                    #       [压缩区 top-k 索引(已 rebase) | SWA 窗口索引(已 rebase) | -1 填充]
+                    #     由 dsv4/sparse_prefill_utils.combine_topk_swa_indices 生成
+                    #     （HCU 上有 LightOp 融合版 combine_topk_swa_indices_hcu）
+                    #   · sparse_raw_indices：同形状的中转缓冲，只有 prefill 需要
+                    #       topk kernel（dsv4/indexer.py:_topk_transform_vectorized）
+                    #       一次算出【两份坐标】：
+                    #         page_indices = (物理页 << page_bits) | 页内偏移 → 池里的 slot
+                    #         raw_indices  = top-k 原始下标                → 请求内的"第几个位置"
+                    #       稀疏 prefill 要先建一块按"每请求压缩区"连续排布的 flat
+                    #       workspace，top-k 结果必须靠 flat = compressed_base[r] + pos
+                    #       线性 rebase 才能落到 workspace 行号上（见
+                    #       dsv4/sparse_prefill_utils.combine_topk_swa_indices 的
+                    #       docstring："Top-k indices are int32 [num_tokens, K] in each
+                    #       request's compressed region"）。
+                    #       物理 slot 是散落的池地址，无法与 base 线性相加，所以 prefill
+                    #       必须保留 raw；decode 不建 workspace、直接在原池上做 paged
+                    #       attention，只需要 page。
+                    #       c128 例外：它不是 top-k 选择，而是"位置之前的每个压缩块"，
+                    #       直接 remap 页索引，所以 set_sparse_topk 里
+                    #       assert raw_indices is None, "c128 has no raw top-k"。
+                    #       无效项一律填 -1（combine 的契约要求 topk_len 内为 -1）。
+                    #   · sparse_topk_lengths：每行实际有效长度（clamp 到 index_topk）
+                    #   · *_flashmla_metadata：FlashMLA 的 SM 调度方案
+                    #     （flash_mla.get_mla_metadata()），按长度与行数算出
+                    #   · 末维按 64 补 -1：flash_mla_sparse_fwd 要求 topk % B_TOPK == 0
+                    #     （h_q=64 用 64、h_q=128 用 128）→ PAGE_INDEX_ALIGNED_SIZE = 64
+                    #
+                    #   【为什么叫"派生"、为什么必须在 ① 之后】
+                    #   它们的第 0 维就是行数、内容由 topk_lengths / page_table 推出，
+                    #   不是独立数据。CP 切完行数变成 N/cp_size：
+                    #     若按整批 N 分配 → 内存浪费 cp_size 倍，且 FlashMLA 的调度
+                    #     是按行数算的，形状不对就会读到未初始化区域。
+                    #   所以顺序必须是"先 ① 切片、再 ② 重建"。
                     core_meta.init_flashmla_related(is_prefill=True)
                     if metadata.indexer_metadata is not None:
+                        # ③ 重建 indexer 元数据（不是切片）。
+                        #
+                        #   【它是什么】indexer 打分需要的"压缩域块表 + 压缩长度"：
+                        #     page_table           按压缩比把 full-page 展开成 indexer-K 池
+                        #                          的 64-slot 块（expand_index_page_table）
+                        #     compressed_seq_lens  每请求"已完成压缩组的个数"
+                        #   两者都由 core 的 per-token 字段推导，行集合一变就失效，
+                        #   所以只能拿新的 core_meta 重新构造，不能切片。
+                        #
+                        #   ★ 【V4.1 上这一步是 no-op】
+                        #   这里的 metadata.indexer_metadata 是 ratio-4 那一份，由
+                        #   init_forward_metadata_prefill 里的 has_c4 决定，而 V4.1 的
+                        #   present_ratios 是 {1,2} → has_c4 为 False → 恒为 None，
+                        #   本分支根本不会进。
+                        #   V4.1 的 prefill 走 dense candidate 路径
+                        #   （_low_ratio_index_topk_dense）：直接用 core 的 page_table 与
+                        #   sparse_page_indices / sparse_raw_indices，不需要这份块表。
+                        #   V4.1 的 c1/c2_indexer_metadata 只存在于 decode 与 prefill
+                        #   图捕获两个场景，且**不在这里重建**（LS 校验强制 prefill
+                        #   graph 关闭，所以这个组合不会出现）。
                         metadata.indexer_metadata = (
                             attn_backend.init_forward_metadata_indexer(core_meta)
                         )
+                    # ④ bounded replay 的尾段元数据也要"事后转换"。
+                    #
+                    #   【尾段是什么】
+                    #   decoder bounded replay 下，L21..L39 只算每请求最后 128 个 token。
+                    #   于是需要一份"尾段子批"的元数据：tail_forward_metadata，
+                    #   其中的 LateLayerTail 记着
+                    #     token_indices  尾行在原 extend 里的行号
+                    #     positions      这些行的绝对位置
+                    #     extend_seq_lens/… 每请求尾长
+                    #     swa_out_cache_loc SWA 写落点
+                    #     （CP 版还有 pad_rows / cp_metadata / local_lens /
+                    #       global_token_indices）
+                    #
+                    #   【为什么此时必须转换】
+                    #   这份元数据是在 runner 的 init_forward_metadata 里按【整批】建的，
+                    #   而 CP 切分发生得更晚（就在本块）。切完之后本 rank 只剩
+                    #   [r, r+cp_size, ...] 这些行，但 tail 里记的是"整批的第 100、101… 行"
+                    #   —— 那些行可能根本不归本 rank，直接拿去用会算错请求/算错位置。
+                    #
+                    #   【转换做了什么】（convert_late_layer_tail_to_hcu_cp）
+                    #   用 legacy_cp=True 重新调一次 _build_late_layer_tail_metadata：
+                    #     · owner_rank = token_indices % cp_size，算出每个尾行归谁
+                    #     · 取本 rank 的那部分（local_tail_rows）
+                    #     · 各 rank 尾行数不同，pad 到 max_local 才能参与集合通信
+                    #     · 生成 gather_index = owner_rank * max_local + slot，
+                    #       供尾段的 all-gather 还原全局尾序
+                    #     · 保留 global_token_indices（原始整批行号），
+                    #       因为 DSpark 的注入按全局 extend 索引，不用 rank-local 行号
+                    #
+                    #   【为什么不在 init 时就按 CP 建】
+                    #   因为那时还不知道这一批会不会切：attn_cp_metadata 在本块才创建，
+                    #   can_dsa_cp_split 也可能因批太短（< cp_size）而整批不切。
+                    #   不切时 tail 必须保持"整批"语义 → 只能事后按实际结果转换。
+                    #
+                    #   【两个硬前提】
+                    #     · 必须是 round-robin：gather_index 的公式隐含"行按 rank 分组、
+                    #       组内保持原顺序"的 interleave 布局；zigzag 不满足，
+                    #       所以在 elif 里直接拒绝，而不是静默用错布局。
+                    #     · 必须启用 MoE A2A 后端：见 hcu_cp_utils.cp_round_robin_input_ids
+                    #       —— a2a=none 时本 rank 持有的是【全量 token 的重排】
+                    #       （reshape(-1,cp).T.flatten()），不是 rank-local 子集；
+                    #       此时"本 rank 的尾行"这个概念不成立，重建会取到错的 token，
+                    #       所以实现里直接 NotImplementedError。
                     if getattr(attn_backend, "tail_forward_metadata", None) is not None:
                         # decoder SWA bounded replay: the tail was built before the split
                         convert = getattr(
@@ -5544,6 +7430,8 @@ class DeepseekV4ForCausalLM(nn.Module):
                                 f"not wired for {type(attn_backend).__name__}"
                             )
                         convert(forward_batch)
+                # ⑤ 非 round-robin 切法 + 开了 bounded replay → 明确拒绝。
+                #   宁可启动期/首请求就炸，也不要静默用错误的尾段布局算出错误结果。
                 elif (
                     getattr(get_attn_backend(), "tail_forward_metadata", None)
                     is not None
@@ -5553,10 +7441,58 @@ class DeepseekV4ForCausalLM(nn.Module):
                         "(interleave) HCU prefill CP split"
                     )
 
+        # 【块 C】进入模型主干（DeepseekV4Model.forward）。
+        #
+        # ★ 这里用 `with` 不是为了"包一段代码好看"，而是为了【成对地改一个
+        #   forward 级全局标志】+ 【退出时清缓存】。三件事：
+        #
+        #   ① with 在 Python 里的语义 = 上下文管理器协议：
+        #        进入块前调 __enter__，离开块时【无论正常还是抛异常】都调
+        #        __exit__。所以它适合做"进入时设状态、退出时一定还原"。
+        #      这里的上下文管理器是 @contextmanager 的生成器写法：
+        #        函数执行到 yield 之前 = __enter__；yield 之后 = __exit__。
+        #
+        #   ② 它设的标志是 forward.attn_input_scattered，取值来自
+        #        AttnTpContext.use_input_scattered(forward_batch)
+        #        = allow_input_scattered            （能力开关，见 init_context）
+        #          and forward_mode.is_extend()     （只有 prefill 有这优化）
+        #          and not is_target_verify()
+        #          and input_ids is not None
+        #          and not forward_batch.can_run_tbo （TBO 有自己的分区，冲突）
+        #      语义：True = 本 rank 的 hidden 只含"自己那份 token"（TP 组内已打散），
+        #            主干里不要再 scatter；False = 输入是完整的，按常规处理。
+        #      内部实现用的是 forward.scoped(...)：保存旧值 → 设新值 → finally 还原
+        #      （曾经的写法是直接赋值，抛异常就不还原 → 标志泄漏到下一个批，
+        #        注释里留了这句："the old in-place swap leaked the flag on exceptions"）。
+        #
+        #   ③ 退出时还会 finally 清掉 forward.set("attn_inputs", None)：
+        #      那是模型里暂存的"本次 attention 输入"，跨 forward 复用会读到上一批
+        #      的张量，所以每批结束必须作废。
+        #
+        # ★ 谁在读这个标志：
+        #     layer_boundary 的 fetch_qkv_latent / fetch_hidden_states
+        #       → 决定要不要再调一次 tp_gather（已经打散了才需要 gather 回来）
+        #     moe/topk.py
+        #       → 影响 MoE 的 token 计数与路由（打散形态下每 rank token 数不同）
+        #
+        # ★ 在 HCU 上的实际情况：allow_input_scattered 的判据里含
+        #   `(_is_cuda or _is_npu)`，HCU 两者皆 False → 恒为 False。
+        #   所以这个 with 在 HCU 上标志恒为 False，实际作用退化为"清 attn_inputs"。
         with get_attn_tp_context().maybe_input_scattered(forward_batch):
+            # ★ 这里的变量名 hidden_states 有误导：它【不一定是张量】。
+            #   Model.forward 的返回有三种形态：
+            #     ① 非最后 PP stage → PPProxyTensors（交给 PP 调度器转发）
+            #     ② 最后 stage、无 aux 捕获 → (hidden, pre_hc_head)
+            #     ③ 最后 stage、有 aux 捕获 → ((hidden, pre_hc_head), aux)
+            #   ②③ 是"体输出元组"，故意整包往下传、不在这里拆，
+            #   由 logits_from_body_output 统一拆（见那里的 6145/6149/6158），
+            #   这样 PP 转发、CP-v2 runner、BCG 都能用同一个入口。
             hidden_states = self.model.forward(
                 input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
             )
+        # 【块 D】非最后 PP stage 只返回 hidden；最后 stage 走 logits。
+        #   logits_from_body_output 同时承担 DSpark aux 与 PD aux 的契约，
+        #   所以任何自研 runner（含 CP-v2 / BCG）都必须走它，不能自己写一份。
         if not self.pp_group.is_last_rank:
             return hidden_states
         return self.logits_from_body_output(input_ids, hidden_states, forward_batch)
@@ -5620,6 +7556,9 @@ class DeepseekV4ForCausalLM(nn.Module):
             logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
             logits_metadata.extend_logprob_start_lens_cpu = tail.extend_seq_lens_cpu
 
+        # hidden_states_before_norm 只在 need_capture 时被用到：processor 会
+        # 优先返回【未过最终 norm】的版本（draft/训练期望的分布）。
+        # 有 aux（DSpark 捕获）时传 None，因为此时返回的是 aux 特征而不是 pre-HC。
         output = self.logits_processor(
             input_ids,
             hidden_states,

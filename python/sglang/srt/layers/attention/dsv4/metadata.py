@@ -177,9 +177,46 @@ class NonPagedIndexerPlan:
 
 @dataclass
 class PagedIndexerMetadata:
+    """indexer（top-k 检索）的输入描述，粒度是【压缩域】而非 token 行。
+
+    ★ 在层次里的位置（详见 deepseek_v4_backend.DSV4Metadata 的类注释）：
+        AttnBackend.forward_metadata : DSV4Metadata
+          ├─ core_attn_metadata   ← 粒度：每 token 行（注意力 kernel 读它）
+          └─ indexer_metadata     ← 本类，粒度：压缩域（只给 indexer 打分用）
+
+      并且同样只有 1 个实例，不是"每压缩块一个对象"；字段的第 0 维是压缩域
+      行数（≈ ceil(seq/ratio)，按请求算）。
+
+    ★ 为什么 CP 重排后只能重建、不能切片：
+        · page_table 是从 core.page_table **展开**出来的（见
+          expand_index_page_table）：一个 full page 展开成若干 64-slot 索引块，
+          展开后的结构不是"行"的直接函数；
+        · compressed_seq_lens 是**按请求**的压缩长度，行被切走 7/8 后推不出来。
+
+    ★ V4.1 的使用面很窄：ratio 1/2 走 c1/c2_indexer_metadata（在
+      DSV4Metadata 上平铺，不在本类里区分），且只在 decode 与 prefill
+      图捕获时构造；prefill 非图路径恒为 None（has_c4=False）。
+    """
+
     page_size: int
     compressed_page_size: int
+    # page_table: (行数, 最多页数) —— 和 core 的 page_table 同源，但粒度是压缩域：
+    #   第 j 列 = "第 j 个压缩条目的页号"。
+    #
+    #   两种来源：
+    #     · ratio 4（V4 Pro）：直接沿用 core.page_table
+    #     · ratio 1/2（V4.1）：core.page_table 经 expand_index_page_table 展开，
+    #       因为 indexer-K 池按 compressed_page_size（64 或 128 slot）分页，
+    #       比 page_size // ratio 更碎：一个 full page 要展开成 blocks_per_page 块
+    #   读取方式（kernel 侧）：第 j 个压缩 slot
+    #       = page_table[b, j // compressed_page_size] * compressed_page_size
+    #         + j % compressed_page_size
+    #
+    #   消费者只有一个方向：indexer 打分后把"第几个块"换成物理 slot
+    #   （dsv4/indexer.py 的 topk_transform_paged 系列）。
     page_table: torch.Tensor
+    # compressed_seq_lens: (bs,) —— 每元素 = 一个请求，压缩域长度 ≈ ceil(seq / ratio)
+    #   （V4.1 取 c1/c2_topk_lengths_clamp1，所以是按请求的、不能从行数推）
     compressed_seq_lens: torch.Tensor
     use_topk_v2: bool
     force_deep_gemm_metadata: bool = False

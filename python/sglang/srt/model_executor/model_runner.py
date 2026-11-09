@@ -1759,17 +1759,47 @@ class ModelRunner:
         reinit_attn_backend: bool = False,
         split_forward_count: int = 1,
     ) -> ModelRunnerOutput:
+        # ==================================================================
+        # 【ModelRunner.forward】一次前向的"外壳"：横切关注点都在这里
+        #
+        #   ★ 它【不做计算】。真正跑模型的是 _forward_raw，而 _forward_raw 再
+        #     按 batch 形态分三条路（model_runner.py:1911 附近）：
+        #       · split prefill        → ModelRunner.forward_split_prefill（PP 切段）
+        #       · decode 且图可用      → decode_cuda_graph_runner.execute（重放）
+        #       · prefill 且图可用      → prefill_cuda_graph_runner.execute
+        #       · 其余                 → eager_runner.execute（真跑 model.forward）
+        #
+        #   本函数负责的是"包在计算外面的一圈"：
+        #     ① 轮次计数与命名：forward_pass_id、step span（性能打点）
+        #     ② 调试/检测：msprobe、canary（金丝雀数值检查）
+        #     ③ 数据采集：expert distribution（专家分布）、routed experts、
+        #        indexer top-k —— 这些都是"算完才拿得到"的旁路产物
+        #     ④ 容错：elastic EP 的 rank 故障重平衡 / 重新加入
+        #     ⑤ 负载均衡：EPLB 计数推进
+        #
+        #   入参：
+        #     forward_batch      本轮批（含 token、位置、槽位、CP 元数据…）
+        #     pp_proxy_tensors   PP 上游 stage 传来的中间张量（PP>1 才有）
+        #     reinit_attn_backend 重放前要不要重建 attention backend（切换 backend 时）
+        #     split_forward_count PP split prefill 的段数
+        #   出参：ModelRunnerOutput（logits 或 PPProxyTensors + 采集结果）
+        # ==================================================================
         # Deprecated kwarg: pre-planners mark the batch themselves now.
+        # ↑ 老参数兼容：现在由 pre-planner 在批上直接打标记，这里只做迁移。
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
         self.forward_pass_id += 1
+        # 全局轮次号：图重放的对齐、专家分布记录、指标都按它做"第几次 forward"。
 
         # Try msprob debugger
         if self.msprobe_debugger is not None:
+            # 昇腾 msprobe 之类的逐算子调试器：包住整个 forward。
             rank_id = self.gpu_id if get_parallel().attn_dp_size > 1 else None
             self.msprobe_debugger.start(model=self.model, rank_id=rank_id)
 
         # Step span
+        # 性能打点的区间名（按 prefill/decode/idle、是否 draft 区分），
+        #   后面 with 里一进一出就是一次 span 记录。
         step_span_ctx = profile_range(
             build_step_span_name(forward_batch, is_draft_worker=self.is_draft_worker)
         )
@@ -1786,16 +1816,47 @@ class ModelRunner:
             else contextlib.nullcontext()
         )
 
+        # canary：KV cache 的"哨兵"（srt/kv_canary/ 模块）。
+        #   原理 = 写时留痕、之后核对：
+        #     · 写 KV 时，旁边跑一个轻量 kernel 记下"这次写了什么"——slot、
+        #       期望的 token id / position，可选再对真实 KV 取哈希
+        #       （RealKvHashMode: NONE / PARTIAL 前 16B / ALL）；
+        #     · 之后（下一次 forward 的 pre_ops，或周期性 sweep）读回这些 slot，
+        #       比对 token 对不对、哈希变没变。
+        #   专门抓"KV 串写 / 层错位 / 历史 KV 被覆盖"这类【不报错但会答错】的
+        #   静默 bug —— CP 广播、LS 借层、HiCache 回载正是高发区。
+        #   违规记进 ViolationLog 环形缓冲；CanaryMode = log（只记）或 raise
+        #   （下一个 D2H pump 后抛给主机）。另有 perturb 自测：主动注入错误，
+        #   验证 canary 自己没失灵。
+        #
+        #   with_active_single_forward_manager(0)：声明"接下来这段 forward 归属
+        #     第 0 个单前向单元"（target；draft/MTP 是别的 index）。内部是
+        #     栈式断言，防止嵌套或括号不配对。
+        #   with_ops_outside_graph(single_forward_indices=[0])：在【图外】跑
+        #     pre/post —— 填充期望 token、容量检查、phase 状态机（CPU 侧、动态，
+        #     录不进 CUDA graph）。与之对应还有图【内】版本
+        #     （pre_ops_maybe_inside_graph）：真正贴着 KV 写的检查 kernel 会被
+        #     capture 进图，重放时零开销。
+        #   maybe_inaccurate_forward_batch 这个参数名是提醒：overlap 下 batch
+        #     对象会被下一轮复用/改写，传进来的引用"可能已不准"，所以 pre 阶段
+        #     就要把需要的字段快照下来。
+        #   只在"非 draft worker 且配了 canary_manager"时启用，否则 nullcontext。
         with (
             canary_ctx,
             step_span_ctx,
             # Dense DSpark drafts run only on active DP groups; recording them
             # inserts unmatched world collectives and overwrites target counts.
+            # ↑ draft worker（DSpark 的草稿模型）只在"活跃的 DP 组"上跑，
+            #   如果它也参与 experts 记录，会插入一次别的 rank 没做的 world
+            #   collective（集合通信对不上），还会把 target 的计数覆盖掉。
+            #   所以 draft worker 直接把这段 region 关掉。
             (
                 get_global_expert_distribution_recorder().disable_this_region()
                 if self.is_draft_worker
                 else contextlib.nullcontext()
             ),
+            # 非 draft：开启"本次 forward 的专家分布记录"，返回的 recorder_outputs
+            #   在退出 with 后才拿得到 metrics（算的时候才知道每个专家吃了多少 token）。
             (
                 contextlib.nullcontext({})
                 if self.is_draft_worker
@@ -1805,6 +1866,8 @@ class ModelRunner:
                 )
             ) as recorder_outputs,
         ):
+            # ★ 真正的执行入口：_forward_raw 内部再按形态分派（图重放 / prefill 图 /
+            #   eager / split prefill），见函数开头总览。
             output = self._forward_raw(
                 forward_batch,
                 pp_proxy_tensors,
@@ -1812,6 +1875,9 @@ class ModelRunner:
                 split_forward_count,
             )
             if self.enable_elastic_ep:
+                # 弹性 EP：如果这一轮有 rank 掉线/恢复，_forward_raw 可能已经失败或
+                #   返回残缺结果；这里做一次重平衡（重建通信组 + 重跑）。
+                #   非弹性部署（默认）不会进这个分支。
                 output = self._maybe_rebalance_after_rank_fault(
                     output,
                     forward_batch,
@@ -1820,12 +1886,33 @@ class ModelRunner:
                     split_forward_count,
                 )
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
+        # 专家分布是"旁路产物"：挂在 output 上带出去，由上层决定要不要上报。draft
+        #   worker 时 recorder_outputs 是空 dict，这里得到 None。
 
+        # overlap 调度下【不要】把结果拷回 CPU：
+        #   下一轮 CPU 还在组批，GPU 结果留在设备上、由下一轮统一取，
+        #   提前 D2H 会打断流水（多一次同步）。非 overlap 才需要立刻拿到。
         no_copy_to_cpu = not get_schedule().disable_overlap_schedule
         if (
             not self.is_draft_worker
             and (experts_capturer := get_global_experts_capturer()) is not None
         ):
+            # MoE routed experts 回传：把"每个 token 每层被路由到哪几个专家"
+            #   收集起来，最终随响应返回给客户端。
+            #   开关：服务端 --enable-return-routed-experts，客户端请求里
+            #         return_routed_experts / routed_experts_start_len；
+            #         OpenAI 协议里对应响应字段 routed_experts（base64）。
+            #   ★ 注意别和 DSpark 的 aux 弄混：DSpark 要的是 hidden states
+            #     （pd_aux_hidden_states），不是专家 id。
+            #   数据形态与落点（见 state_capturer/）：
+            #     · MoE gate 选专家时，把 [token, topk] 的专家 id 写进一个按
+            #       dp_rank 分区的 device buffer（每 rank 只覆盖自己那段 token）；
+            #     · 这里 on_forward_end 把它整理成 TopkCaptureOutput
+            #       （out_cache_loc + topk + host_cache）；
+            #     · finalize 时 host_cache.buffer[out_cache_loc] = topk —— 拿
+            #       KV slot 当索引，所以跨 chunk / 跨步都能对齐。
+            #   只在非 draft 上收集：draft 只跑在活跃 DP 组，参与会插进别的
+            #   rank 没做的集合通信。
             output.routed_experts_output = experts_capturer.on_forward_end(
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
@@ -1834,6 +1921,8 @@ class ModelRunner:
             )
 
         if (indexer_capturer := get_global_indexer_capturer()) is not None:
+            # indexer 的 top-k 选择回传（用于稀疏性分析 / 调试）。图重放路径
+            #   只能按 graph 的固定 bs 取，所以传 cuda_graph_batch 进去。
             output.indexer_topk_output = indexer_capturer.on_forward_end(
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
@@ -1842,6 +1931,8 @@ class ModelRunner:
             )
 
         # should_advance_eplb_counter is always True on non-hip platform
+        # EPLB（专家并行负载均衡）：每跑完一次 forward 推进一次统计，供重排专家
+        #   分布用。HIP 上按 should_advance_eplb_counter 的判定决定是否推进。
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
             self.eplb_manager.on_forward_pass_end()
 
@@ -1849,6 +1940,7 @@ class ModelRunner:
         #     dumper.step()
 
         if self.msprobe_debugger is not None:
+            # 与开头的 start 配对：停止本次采集并推进到下一步。
             self.msprobe_debugger.stop()
             self.msprobe_debugger.step()
 
@@ -1856,9 +1948,14 @@ class ModelRunner:
             get_exec().moe.elastic_ep_backend is not None
             and not self._elastic_cuda_graph_enabled()
         ):
+            # 弹性 EP 的收尾：让之前掉线、现在已经恢复的 rank 重新加入通信组。
+            #   图模式下不能动态改组，所以排除掉。默认部署不走这里。
             self.maybe_join_ep_ranks()
 
         return output
+        # ModelRunnerOutput：logits（或 PPProxyTensors）+ can_run_graph
+        #   + 上面挂的 expert_distribution_metrics / routed_experts_output /
+        #   indexer_topk_output 这些旁路产物。
 
     def _maybe_execute_deferred_mamba_cow_and_clear(
         self, forward_batch: ForwardBatch
@@ -1915,16 +2012,52 @@ class ModelRunner:
         reinit_attn_backend: bool = False,
         split_forward_count: int = 1,
     ) -> ModelRunnerOutput:
+        # ==================================================================
+        # 【_forward_raw】真正的执行分派器：决定这一次前向走哪条路
+        #
+        #   由 ModelRunner.forward 调用（外层已做完计数/打点/canary/采集）。
+        #   四条路，按判定顺序：
+        #     ① decode + 有可用 decode 图 → decode_cuda_graph_runner.execute
+        #        命中就【立即返回】—— 图的 static buffer 已经 pre-pad 过，
+        #        不需要下面的 _prepare_eager_forward_batch
+        #     ② split prefill（PP 切段）  → ModelRunner.forward_split_prefill
+        #        留在 ModelRunner 上，不走 runner（它要按段切层区间）
+        #     ③ prefill + 有可用 prefill 图 → prefill_cuda_graph_runner.execute
+        #     ④ 其余（decode eager / extend / idle）→ eager_runner.execute
+        #        这条路最终调 model.forward(...)，进入 DeepseekV4ForCausalLM
+        #
+        #   ②③④ 之前要先做两件"活批"准备（图路径除外）：
+        #     · _prepare_eager_forward_batch：DP/MLP-sync padding + attn-tp 归一化，
+        #       它设的 global_dp_buffer_len / padded token 数是集合通信的尺寸依据
+        #     · _maybe_execute_deferred_mamba_cow_and_clear：把延迟的 mamba COW/clear
+        #       在 forward 流上执行掉（后面的 extend 分派要读这个池）
+        # ==================================================================
         if has_forward_context():
+            # 外层已经建过（例如 TpModelWorker 或更上层），复用即可 —— 不能嵌套。
             ctx_mgr = contextlib.nullcontext()
         else:
+            # forward_context 把 attn_backend 挂到全局，供各层用
+            #   get_attn_backend() / get_token_to_kv_pool() 取到（模型代码处处依赖它）。
             ctx_mgr = forward_context(ForwardContext(attn_backend=self.attn_backend))
         with ctx_mgr:
+            # "这次是不是图模式" 的判定：CPU 后端用 is_cpu_graph，其他用 is_cuda_graph。
+            #   · is_cuda_graph()：DECODE / TARGET_VERIFY / IDLE / DLLM_EXTEND
+            #   · is_cpu_graph() ：只有 DECODE
+            #   ★ 两者的"图"不是一回事：
+            #     CUDA graph = stream capture 录下 kernel 序列，replay 一次 launch 回放；
+            #     "CPU graph"（CPUGraphRunner）= torch.compile(model.forward,
+            #       dynamic=False)，靠 Dynamo 追踪 + Inductor 生成【固定 shape 的
+            #       专用 CPU 代码】并缓存。它没有 capture/replay，收益是砍掉
+            #       decode 每步的 Python 调度开销（CPU 上 kernel 很短，这部分占比高）。
+            #     共同点是都复用了"bs 分桶 + 预分配 static buffer"这套框架。
+            #   只对 DECODE 开：prefill 每条请求长度都不同，固定 shape 编译会爆炸。
             mode_check = (
                 forward_batch.forward_mode.is_cpu_graph
                 if self.device == "cpu"
                 else forward_batch.forward_mode.is_cuda_graph
             )
+            # 三个条件都满足才算"可用图"：模式是图 + runner 存在 + 形状/bs 命中
+            #   （can_run_graph 里会检查 bs 是否在捕获过的桶里、有无不支持的字段）。
             can_run_graph = bool(
                 mode_check()
                 and self.decode_cuda_graph_runner
@@ -1935,12 +2068,32 @@ class ModelRunner:
                 forward_batch.forward_mode.is_decode()
                 and self.hisparse_coordinator is not None
             ):
+                # HiSparse（分层稀疏 KV）：device 上只留一块"工作集" buffer，
+                #   历史 KV 常驻 host；每步 decode 前按 top-k 选择把需要的块
+                #   swap-in 到 device，算完即被下一步覆盖。
+                #   解决的问题：稀疏注意力（DSA / MiniMax M3）每步只读 top_k 个块，
+                #   但序列可能有几十万 token —— 全放显存放不下，全放 host 每步读
+                #   全量又太慢。于是 device 占用从 O(seq_len) 降到
+                #   O(top_k + 窗口)；代价是每步一次 block 级 H2D（远小于全量）。
+                #   这两句在做什么：
+                #     · wait_for_pending_backup：上一步 decode 产生的 token KV 是
+                #       【异步备份到 host】的（_eager_backup_previous_token），
+                #       这里等它落地 —— 否则本步 swap-in 可能与备份写同一页冲突。
+                #     · num_real_reqs.fill_(batch_size)：device buffer 按最大 bs
+                #       预留（含 padding/空闲槽），把真实请求数告诉换入 kernel，
+                #       它按这个数裁行，避免给空槽做无谓 IO。
+                #   ★ HCU 的 LayerSplit 移植目前不支持 HiSparse（validation 会拒）。
                 forward_batch.hisparse_coordinator = self.hisparse_coordinator
                 self.hisparse_coordinator.wait_for_pending_backup()
                 self.hisparse_coordinator.num_real_reqs.fill_(forward_batch.batch_size)
 
             # Replay cuda graph if applicable
             if can_run_graph:
+                # ① decode 图重放：直接把整张图 launch 出去。
+                #   这里【早返回】是刻意的 —— 图的 static input buffer 在上一次
+                #   load_batch 时已经按桶大小 pre-pad 过，若再走下面的
+                #   _prepare_eager_forward_batch（它按活批重算 padding）会把图的
+                #   布局打乱。运行期唯一要更新的就是 out_cache_loc / seq_lens。
                 ret = self.decode_cuda_graph_runner.execute(
                     forward_batch,
                     pp_proxy_tensors=pp_proxy_tensors,
@@ -1953,18 +2106,31 @@ class ModelRunner:
             # forward all run the live batch and need this first — it sets
             # global_dp_buffer_len / padded token counts that graph eligibility
             # and the collectives depend on.
+            # ↑ 三条"活批"路径的公共准备：
+            #   · DP attention：各 DP 组 token 数不同，要 pad 到全局一致，
+            #     并把 global_dp_buffer_len / padded token 数写进 batch；
+            #   · attn-tp 归一化：让每个 TP rank 看到的行数一致。
+            #   这些值是后面集合通信的尺寸依据，也是 prefill 图能否命中的判据。
             self._prepare_eager_forward_batch(forward_batch)
 
             # Deferred mamba COW/clear on the forward stream, before the extend
             # dispatch below reads the pool.
+            # ↑ Mamba 混合模型的 copy-on-write / clear 被延迟到这里，是因为
+            #   它们必须排在 forward 流上（之前可能还没有流上下文）。
+            #   必须在下面 extend 分派读取池状态【之前】执行掉。
             self._maybe_execute_deferred_mamba_cow_and_clear(forward_batch)
 
             dwdp_mgr = get_global_dwdp_manager()
             if dwdp_mgr is not None:
+                # DWDP（decode 阶段的权重数据并行）提前把前几层权重拉过来，
+                #   让后面的层计算不用等权重加载。没启用时是 None。
                 dwdp_mgr.prefetch_first_layers()
 
             if forward_batch.forward_mode.is_split_prefill():
-                # Layer-split mode; stays on ModelRunner, not the eager runner.
+                # ② split prefill（PP 切段）：一个批按层区间拆成多次前向。
+                #   Layer-split mode; stays on ModelRunner, not the eager runner.
+                #   ★ 注意这里的 "layer split" 指 PP 的层切分，与
+                #     --enable-cp-cache-layer-split（KV 切层）不是一回事。
                 ret = self.forward_split_prefill(
                     forward_batch,
                     reinit_attn_backend=reinit_attn_backend,
@@ -1972,21 +2138,31 @@ class ModelRunner:
                 )
             elif (
                 forward_batch.forward_mode.is_extend(include_draft_extend_v2=True)
+                # 以下五个条件共同决定"能不能走 prefill 图"：
                 and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
+                #   ↑ 没捕获过图时，这个槽位放的是 EagerRunner 占位对象
                 and self.prefill_cuda_graph_runner is not None
                 and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
+                #   ↑ 形状/bs 是否命中捕获过的桶
                 and forward_batch.token_indices_to_pool is None
+                #   ↑ 需要动态 token→池索引的请求（部分多模态/池注入）不能重放，
+                #     因为图里录的是固定索引
                 and _prefill_cuda_graph_allows_context_parallel(
                     self.prefill_cuda_graph_runner, forward_batch
                 )
+                #   ↑ CP 只在"图里真的捕获过 CP body"时放行；HCU 上
+                #     get_cp_strategy() 为 None，所以这条直接放行
             ):
                 # Prefill cuda graph (piecewise).
+                # ③ prefill 图（piecewise 分段编译）：图里录的是 layer_model.forward
+                #   或外层 model.forward，元数据初始化也在图内。
                 kwargs = self._extend_forward_kwargs(forward_batch, pp_proxy_tensors)
                 category = (
                     "target_verify"
                     if forward_batch.forward_mode.is_target_verify()
                     else "extend"
                 )
+                # 设备计时按 "extend / target_verify" 分类统计（投机验证单独一类）。
                 # TODO: the timing here is too broad -- it also includes
                 # load_batch time. Move it into the prefill cuda graph runner
                 # to capture only the model.forward part.
@@ -1995,7 +2171,10 @@ class ModelRunner:
                         forward_batch, **kwargs
                     )
                 can_run_graph = True
+                # 标记"这次确实走了图"，供上层（capturer 切片、指标）判断。
             else:
+                # ④ eager：decode / extend / idle 都由 runner 内部再分派。
+                #   EagerRunner.execute 里才是 init_forward_metadata + model.forward。
                 # Eager: decode / extend / idle dispatched inside the runner.
                 ret = self.eager_runner.execute(
                     forward_batch, pp_proxy_tensors=pp_proxy_tensors
@@ -2005,9 +2184,14 @@ class ModelRunner:
                 forward_batch.global_num_tokens_cpu is not None
                 and self.pp_group.is_last_rank
             ):
+                # DP attention 的收尾：把各 DP 组真实 token 数同步回来、裁剪 padding。
+                #   只在最后一个 PP stage 做（只有它手里是最终输出）。
+                #   非 DP 场景 global_num_tokens_cpu 为 None，整段跳过。
                 forward_batch.post_forward_mlp_sync_batch(ret)
 
             return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
+            # logits_output 可能是 LogitsProcessorOutput，也可能是 PPProxyTensors
+            #   （非最后 stage）；can_run_graph 区分这次是图还是 eager。
 
     def _preprocess_logits(
         self,

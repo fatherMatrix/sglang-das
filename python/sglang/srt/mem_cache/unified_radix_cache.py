@@ -626,24 +626,40 @@ class UnifiedRadixCache(BasePrefixCache):
         same_results=["result.prefix_len"],
     )
     def insert(self, params: InsertParams) -> InsertResult:
+        """把一个前缀插进 radix 树 —— **KV 登记的唯一入口**。
+
+        ★ 它自己不做 KV 搬运，只做两件事：
+            ① 驱动树的可恢复遍历（begin_insert / resume_insert）；
+            ② 在每一步的"屏障"处应用该步产生的 actions
+               （Backup = 备份到 L2、Free = 释放重复页、Split = 切叶…）。
+
+        为什么写成"可恢复的推泵"而不是一次递归：
+          插入过程中可能需要在某个节点【先备份完再继续】（host backup barrier），
+          也就是要等一次异步 D2H/D2H 完成。把遍历做成"可以被切开、下次 resume"
+          的形式，才能在等待期间让出主流 —— 这与 8·2 的 write 队列设计是一套。
+
+        `_apply_cache_actions` 里遇到 `BackupKV` 就调
+        `_execute_and_commit_kv_backup` → `controller.write`，这就是 L1→L2 的起点。
+        """
         if self.disable:
             return InsertResult(prefix_len=0)
-        # Fail fast on re-entrancy without touching the in-flight walk.
+        # 重入保护：树遍历里不能嵌套另一个 insert（会打乱 in-flight 的游标）。
         assert not self.tree_core.has_ongoing_insert(), "re-entrant insert"
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.begin_insert_walk()
-        # Pump the resumable insert, applying each step's actions at its barrier.
+        # 推泵：每一步先应用 actions（可能在此等待备份完成），再决定是否继续。
         try:
             step = self.tree_core.begin_insert(params)
             while True:
+                # 应用本步 actions：备份 / 释放 / 切叶 / 组件动作……
                 self._apply_cache_actions(step.actions)
                 if step.result is not None:
-                    # Walk actions flow through the steps; the result is action-free.
+                    # 走完了。actions 在过程中已逐批应用，结果里不再携带它们。
                     assert not step.result.cache_actions
                     return step.result
                 step = self.tree_core.resume_insert()
         finally:
-            # Drain still-pending actions so frees reach the allocator on abort.
+            # 即使中途异常/被拒，也要把剩余 actions 排干，否则 frees 到不了 allocator。
             self._apply_cache_actions(self.tree_core.end_insert())
             if self.buffer_pipeline is not None:
                 self.buffer_pipeline.end_insert_walk()
@@ -1099,24 +1115,198 @@ class UnifiedRadixCache(BasePrefixCache):
         self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
 
     def checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
-        """Insert ``[cache_protected_len, up_to)`` of the request's record and
-        move its tree lock onto the node the insert ended on."""
-        # A finished request hands its component state (mamba) to the tree
-        # instead of forking it, and the tree frees what the request still held.
+        """把请求算好的 KV **登记进 radix 树**，并把树锁挂到插入点。
+
+        ★ 一句话：**key 用内容（token ids），value 用位置（req_to_token 的 slot）**；
+          插入后把请求的 slot 改成树上那份 canonical 的 slot（去重），再让
+          cache_protected_len 前进到"树真正拥有"的长度。
+
+        ══════════════════════════════════════════════════════════════════
+        先把八个名字钉死（全文只围绕它们，见下方"变量字典"）
+        ══════════════════════════════════════════════════════════════════
+          up_to              调用方给的"算到哪"（chunk 末尾 / 请求末尾）
+          cache_protected_len 树【已经拥有】的前缀长度（上次插入后推进的）
+          cache_inserted_len  本请求【已经插过】的长度（防重复记命中）
+          token_ids          fill_ids[:up_to]，本轮要处理的内容
+          effective_cache_len 各组件协商后"真正能缓存"的长度（取 min + floor）
+          page_aligned_len   len(key) 页对齐后 —— 树里只存整页
+          kv_indices_orig    req_to_token[req, :len(token_ids)]，位置（slot）
+          new_indices        重新 match 后，树上的 canonical slot（用于改绑）
+
+        ══════════════════════════════════════════════════════════════════
+        例 A：chunked prefill 分两段（page_size=256，prompt=600 token）
+        ══════════════════════════════════════════════════════════════════
+          （例 A/B 里 effective_cache_len == len(token_ids)，因为两个组件都不否决
+            —— 这是【最常见】的路径，所以看起来"协商没变化"；真正的截断见例 C）
+          chunk1：算到 400 → checkpoint(up_to=400)
+              protected=0    inserted=0
+              token_ids len=400 → effective=400 → page_aligned=256
+              values = kv[0:256]            ← 只把整页的部分入树
+              insert(prev=0) → 新建节点 key=[0,256)，result.prefix_len=256
+              ⑨ match → new_indices = 256 个
+              ⑩ 改绑 [0,256)  →（就是自己那份，无变化）
+              ⑫ protected=256, inserted=256
+              ⇒ 尾巴 [256,400) 仍在请求手里，没进树
+
+          chunk2：算到 600 → checkpoint(up_to=600)
+              protected=256  inserted=256
+              token_ids len=600 → effective=600 → page_aligned=512
+              values = kv[0:512]
+              insert(prev=256) → 只处理 [256,512)，挂在上面的节点下
+              ⑨ match → new_indices = 512 个
+              ⑩ 改绑 [256,512)（前缀那段不动）
+              ⑫ protected=512, inserted=512
+
+          请求结束 release(owned=600)：key 页对齐=512 已插；free 尾巴 [512,600)
+
+        ══════════════════════════════════════════════════════════════════
+        例 B：两个请求算了同一段前缀 → 改绑（去重）
+        ══════════════════════════════════════════════════════════════════
+          B、C 同时算 [0,256)，B 用 slot 900..1155，C 用 slot 1200..1455
+          C 先插入 → 树上有节点 key=[0,256)，value=1200..1455
+
+          B 后插入：insert 命中 C 的节点（内容相同）
+              result.prefix_len = 256
+              ⑨ match → new_indices = 1200..1455（C 的）
+              ⑩ 改绑：req_to_token[B, 0:256] = 1200..1455
+              insert 产生的 FreeDeviceKV action 释放 B 的 900..1155
+              ⇒ 树上【仍然只有那一个节点】，B 之后读 C 的页（内容一样）
+              ★ 这就是"改绑 = 只改索引、不搬数据"；旧 slot 作废
+
+        ══════════════════════════════════════════════════════════════════
+        例 C：effective_cache_len 真的被截短
+              （FULL 命中的边界 比 SWA 落地的边界 更远）
+        ══════════════════════════════════════════════════════════════════
+          先纠正一个容易想错的地方：**树里的"内容"和本次 match 的"落地"不是一回事**
+
+            树里的内容（FULL）：key 覆盖到 1536 —— 这 1536 个 token 的 FULL KV 都在
+            本次 match 落地    ：只到 768（device_prefix_len + host_hit_length = 768）
+
+          一张图看清三个位置（纯 ASCII，等距 48 token/列，刻度严格对齐）：
+
+                0             768            1536      2000
+                +---------------+---------------+---------+
+           FULL [===============================|.........]
+           SWA  [***************|xxxxxxxxxxxxxxxxxxxxxxxxx]
+           INSERT               [---------------]
+                                ^               ^
+                           landing=768    branching=1536
+
+            图例：FULL 行 `=` 已在树上、`.` 本次新算、`|` 是 1536 分界；
+                  SWA 行 `*` 表示【SWA 侧仍可恢复】（这一节点 device 有值，或 host 有副本）、
+                  `x` 表示 SWA 既无 device 也无 host；
+                  INSERT 是本轮要补进树的那一段。
+
+          ★ 别误读这张图：SWA 行左侧那段 `*` **不是**"host 上存了 768 个 token 的 SWA"。
+            SWA 只保留窗口；host 上的覆盖是【历次 backup 累积】出来的，不是一次性整段。
+
+          为什么 SWA 侧在 768 就停（逐条对代码）：
+            ① walk 的循环只在两种情况下停：key 不匹配，或 child.evicted and not child.backuped
+               （即"设备没有、host 也没有"）。而 full_kv_hit_length 是**纯按 key 累加**的，
+               不看组件 validator（见 _match_prefix_helper:1001）。
+            ② 能否"落地"（device_prefix_len / host_hit_length）却要求**所有组件 validator 通过**
+               （_update_best_if_valid）；SWA 的判定是
+                 if value is None and (match_device_only or host_value is None): fail
+               —— 只看 host_value **是否存在**，不检查它有多少行。
+            ③ SWA 的 host 覆盖为什么可能不足：L2 备份不是整段——
+               _collect_unbacked_swa_nodes_in_window 沿父链只收集
+               「一个滑动窗口内、且 cd.value is not None and cd.host_value is None」的节点，
+               covered >= sliding_window_size 或遇到 value/host 都为 None 就 break。
+               （TRAILING_PAGES 是 L3/prefetch/linker 那一侧的 hit policy，只取节点 host_value 的尾部页，
+                 与 L2 备份的收集范围是两件事。）
+               ⇒ SWA 尾部窗口之外的那些节点：device 早被 free、host 也没有 →
+                  SWA validator 失败 → 落地边界停在那里
+               ⇒ 但 FULL 仍 backuped ⇒ walk 继续 ⇒ full_kv_hit_length 一路加到 1536
+            ④ 所以 768 这个数的准确含义是"**最早一个 SWA 不可恢复的节点**的起点"，
+               具体值取决于 SWA 尾部窗口落在哪些节点上、那些节点有没有 host 副本；
+               例中 768 只是示意值，不是公式算出来的。
+
+            ⇒ full_kv_hit_length = 1536  >  落地 768
+            ⇒ swa_branching_seqlen = page_align(1536) = 1536
+              （代码注释原话：Full KV may extend beyond the latest reusable SWA window）
+
+          于是：
+
+            cache_protected_len     = 768           ← 本次【落地】的边界（不是"树里只有 768"）
+            up_to                   = 2000
+            len(token_ids)          = 2000
+            FULL  prepare → None            （不表态，用全长 2000）
+            SWA   prepare → 1536            （branching_seqlen=1536 > protected=768）
+            effective_cache_len     = min(2000, 1536) = 1536   ← ☆ 这里才变
+            floor_cache_len         = 1536  （DCU 上恒等；只有 NPU C128 会改）
+            page_aligned_len        = 1536  （恰好 6×256，页对齐不丢）
+
+          ⇒ 本轮只插 [768, 1536)；[1536, 2000) 留在请求手里
+             为什么不多插到 2000：1536 之后是本次【新算】的内容，树里没有；
+             而 SWA 的 live 窗口只覆盖最后一段，把新内容也插进去会让
+             "树上节点比窗口可支撑的范围更长"，下一段就接不上了。
+
+          ★ 名字里的 "branching" 指的是：1536 之后树里【已经分叉】成多条续写
+            （别的请求各写了不同的后半段），那些不属于本请求；而 [768,1536)
+            这段是"FULL 有、SWA 缺"的公共前缀，把它补齐才算真正共享到位。
+          ★ 另外两种"变短"的来源（DCU 上没有）：
+            · MAMBA 组件：SSM 状态必须挂在精确 token 前缀上，它会返回自己的长度
+            · NPU C128 sidecar：floor_cache_len 把长度对齐到 C128 页组
+
+        ══════════════════════════════════════════════════════════════════
+        十四条步骤（代码里用 ① ~ ⑭ 标注）
+        ══════════════════════════════════════════════════════════════════
+          ① 组装 InsertParams（上下文：prev_prefix_len / inserted_len / priority …）
+          ② 各组件协商 effective_cache_len（取 min）+ floor_cache_len 对齐
+          ③ 建 RadixKey（token 内容 + extra_key + salt + is_bigram）
+          ④ 未结束的请求：先放掉滑窗之外的 SWA 槽位
+          ⑤ effective_cache_len<=0 → 只清理，不插
+          ⑥ page 对齐 key/value → self.insert(params)  ← 真正入树
+          ⑦ 被 rotation 分片契约拒绝 → 整段放弃（请求继续独占自己的页）
+          ⑧ 单组件模型：在 prompt 边界再插一次，把叶子切成 prompt / 生成两段
+          ⑨ 重新 match：拿到插入后树上的 canonical 路径
+          ⑩ 把 req_to_token 改绑到 canonical 位置（去重）
+          ⑪ 换锁：unlock 旧叶子、lock 新叶子
+          ⑫ 账本：cache_protected_len 前进到 len(new_indices) ← release 只 free 尾巴的原因
+          ⑬ 组件清理（MAMBA ping-pong / 压缩半块 / 交接组件状态）
+          ⑭ 流式会话：结束请求登记叶子引用
+
+        ══════════════════════════════════════════════════════════════════
+        变量字典（例 A 的两段数值，便于对照）
+        ══════════════════════════════════════════════════════════════════
+          名字                  例A-chunk1   例A-chunk2   含义
+          up_to                    400          600      算到哪
+          cache_protected_len        0          256      树已拥有
+          cache_inserted_len         0          256      本请求已插过
+          len(token_ids)           400          600      内容长度
+          effective_cache_len      400          600      组件允许缓存
+          page_aligned_len         256          512      可入树（整页）
+          len(kv_indices_orig)     400          600      位置条数
+          len(values)              256          512      入树 value 长度
+          len(new_indices)         256          512      match 后的 canonical
+          尾巴（未入树）        [256,400)   [512,600)    留给下次/释放
+
+          例 C（唯一会变的一行）：
+              up_to=2000  protected=768  effective=1536  page_aligned=1536
+              —— effective 被 SWA 的 branching 截断，其余变量照常派生
+        """
+        # 已结束的请求把组件状态（mamba）交给树、而不是 fork 一份；树会接手它仍持有的资源。
         is_finished = req.finished()
         token_ids = req.full_untruncated_fill_ids[:up_to]
 
+        # 树被禁用（例如某些临时请求）→ 只清理组件状态，什么都不插。
         if self.disable:
             if is_finished:
                 for comp in self._components_tuple:
                     comp.cleanup_after_caching_req(req, is_finished=True)
             return
 
+        # ★★ 位置从哪来：req_to_token 的 [0, len) 这一段 slot。
+        #    这就是文档 8·1·3 说的"只有一套 slot"——不按层、不按组件。
         kv_indices_orig = self.req_to_token_pool.req_to_token[
             req.kv.req_pool_idx, : len(token_ids)
         ]
 
-        # components prepare insert data + return effective cache_len
+        # ── ① 组装 InsertParams：先只放上下文，key/value 稍后填 ──────────────
+        #   prev_prefix_len = cache_protected_len
+        #     ↑ 树里【已经拥有】的前缀长度（上一次 insert 后推进的），本次只插它之后的部分
+        #   inserted_len    = cache_inserted_len
+        #     ↑ 本请求已插过的长度；只有超过它的节点才记"命中"，防止重复计数
         insert_params = InsertParams(
             prev_prefix_len=req.kv.cache_protected_len,
             inserted_len=req.kv.cache_inserted_len,
@@ -1124,6 +1314,30 @@ class UnifiedRadixCache(BasePrefixCache):
             session_id=req.session_id,
             rotation_base=req.kv_rotation_base,
         )
+
+        # ── ② 各组件协商"真正能缓存多长" ────────────────────────────────────
+        #   每个组件都能独立否决尾部，取 min ⇒ effective_cache_len（最保守者说了算）。
+        #
+        #   ★ V4.1 Flash（DCU）上 self._components_tuple 只有两个：
+        #       FULL（ComponentType.FULL，id=0）—— FullComponent 不覆写
+        #            prepare_for_caching_req → 走 base 的 `return None`（不表态，用全长）
+        #       SWA （ComponentType.SWA， id=1）—— SWAComponent 会：
+        #            ① 把 req.kv.get_evicted_seqlen(SWA) 写进 insert_params
+        #               （"这段已被墓碑化"的边界，插入时按墓碑处理）
+        #            ② 若 swa_branching_seqlen > cache_protected_len，返回
+        #               branching_seqlen + is_eagle（分支点之前才值得入树）
+        #     MAMBA / C128 在 DCU 上不存在（C128 是 NPU 的 sidecar，
+        #     MAMBA 要求 hybrid_ssm）。压缩 KV（C1/C2）与 indexer 池
+        #     【不是】tree component —— 它们以"随节点一起搬的附加 transfer"
+        #     （comp_xfers / sidecar）形式参与备份，不参与长度协商。
+        #
+        #   floor_cache_len：只有 NPU 的 C128 sidecar 覆写（对齐 C128 页组）；
+        #     FULL / SWA 都是 base 的恒等实现，所以 DCU 上这一步不改长度。
+        #
+        #   ★ 什么时候 effective != len(token_ids)（例 C）：
+        #       SWA 返回 branching_seqlen（分叉点落在 [protected, token 总长) 之间）
+        #       MAMBA 返回自己的精确前缀长度（DCU 上没有 MAMBA）
+        #     其余情况两个组件都返回 None ⇒ effective 就是全长的"不变"路径。
         effective_cache_len = len(token_ids)
         for comp in self._components_tuple:
             cl = comp.prepare_for_caching_req(
@@ -1135,9 +1349,15 @@ class UnifiedRadixCache(BasePrefixCache):
             if cl is not None:
                 effective_cache_len = min(effective_cache_len, cl)
 
+        # 再把长度往下取整到组件要求的边界（floor_cache_len，例如按页/按 ratio）
         for comp in self._components_tuple:
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
+        # ── ③ 建 Radix 的 key（内容寻址）─────────────────────────────────────
+        #   key 只含 token 内容 + 会影响"能否复用"的额外维度：
+        #     extra_key  ：多模态/agent 之类的命名空间隔离
+        #     is_bigram  ：EAGLE 的 bigram key 比 token 数少 1
+        #     cache_salt ：用户级缓存盐（同内容不同盐不能互相命中）
         radix_key = RadixKey(
             token_ids[:effective_cache_len],
             req.extra_key,
@@ -1145,6 +1365,10 @@ class UnifiedRadixCache(BasePrefixCache):
             cache_salt=req.cache_salt,
         )
 
+        # ── ④ 未结束的请求：把"滑窗之外"的 SWA 槽位先放掉 ───────────────────
+        #   插入会停在 page_floor(len(key))，如果叶子上保留的 SWA 不足一个窗口，
+        #   插入后的 match 会把它判为不可用。所以先把窗口外的槽位释放（它们本来
+        #   也永远不会再被读到）。bigram key 比它覆盖的 token 少 1，故用 len(key)-1。
         if (
             not is_finished
             and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
@@ -1157,6 +1381,7 @@ class UnifiedRadixCache(BasePrefixCache):
             for comp in self._components_tuple:
                 comp.free_out_of_window_slots(req, len(radix_key) - 1, insert_params)
 
+        # ── ⑤ 长度为 0（对齐后什么都不剩）→ 只做清理，不插 ──────────────────
         if effective_cache_len <= 0:
             for comp in self._components_tuple:
                 comp.cleanup_after_caching_req(
@@ -1166,14 +1391,26 @@ class UnifiedRadixCache(BasePrefixCache):
 
         kv_indices = kv_indices_orig[:effective_cache_len]
 
+        # ★ 树只存【整页】：key 按 page_size 对齐，value 相应截断。
+        #   所以"KV 入树"的粒度是页（与备份、广播的粒度一致）。
         radix_key = radix_key.page_aligned(self.page_size)
         page_aligned_len = len(radix_key)
+        # copy=True：value 必须与 req_to_token 解耦 —— 请求释放后 req 那一行会被改写，
+        # 而树里的 value 要长期保存这串 slot。
         values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
 
-        insert_params.key = radix_key
-        insert_params.value = values
+        insert_params.key = radix_key       # 内容寻址（token ids）
+        insert_params.value = values        # 位置（slot 号）
+        # ★★ 真正的 insert：内部走 begin_insert/resume_insert（可恢复的多步树操作），
+        #    每步返回一批 CacheAction；其中 BackupKV 才是"备份到 L2"的信号。
+        #    例 A-chunk1：key=[0,256)、value=256 个 slot → 新建节点，prefix_len=256
+        #    例 B       ：命中 C 的同内容节点 → prefix_len=256，不新建
         result = self.insert(insert_params)
 
+        # ── ⑦ 插入被"分片契约"拒绝 → 整段放弃，保持请求独占自己的页 ────────
+        #   场景：分页分片（rotation_base）下，本次 value 所属的链与已匹配链不一致。
+        #   若强行 graft，请求那一行会混用两条链的 locs，破坏 cyclic-owner gather 契约。
+        #   所以：不做去重 free、不重绑定、不改保护长度 —— 该请求继续用自己的页。
         if result.rotation_tail_declined:
             # Rotation-base discontinuity with the matched chain (pipelined
             # batches raced this request's insert against another chain over
@@ -1198,9 +1435,10 @@ class UnifiedRadixCache(BasePrefixCache):
             req.disagg_page_indices = None
         req.kv.cache_inserted_len = max(req.kv.cache_inserted_len, page_aligned_len)
 
-        # Split the leaf at the prompt boundary so eviction can drop the output
-        # KV without the prompt. prev_prefix_len keeps the overlapping indices
-        # from being freed as duplicates.
+        # ── ⑧ 在 prompt 边界把叶子切开（仅单组件 / 纯 FULL 的模型）───────────
+        #   目的：让"prompt 段"和"生成段"成为两个节点 ——
+        #   淘汰时可以只丢生成段的 KV，prompt 仍可复用。
+        #   prev_prefix_len=len(prompt_key) 让重叠的那段不被当作重复页 free 掉。
         prompt_key = RadixKey(
             req.origin_input_ids,
             req.extra_key,
@@ -1219,10 +1457,17 @@ class UnifiedRadixCache(BasePrefixCache):
                     value=values[: len(prompt_key)],
                     prev_prefix_len=len(prompt_key),
                     inserted_len=len(prompt_key),
-                    priority=insert_params.priority + 1,
+                    priority=insert_params.priority + 1,   # prompt 段优先级更高（更该留住）
                 )
             )
 
+        # ── ⑨ 重新 match 一次：拿到"插入后树里到底有什么" ─────────────────────
+        #   为什么要 match 而不是直接用 result：
+        #     insert 可能把多个请求的相同前缀合并到同一个节点，canonical 的
+        #     device locs 由树决定；请求要"改绑"到那份 canonical 页上（去重），
+        #     所以必须从树上重新取一次路径。
+        #   return_full_match：DSV4 的 prompt 捐赠建的是 full-only 叶子（SWA 是墓碑），
+        #   必须按 full 的驻留情况来改绑。
         # Match prefix. SWA insertion retains one extra window before the
         # page-aligned boundary, so the normal match remains safe to repoint.
         # DSV4 prompt donation deliberately creates a full-only leaf whose SWA
@@ -1235,6 +1480,7 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         )
         new_last_node = match_result.last_device_node
+        # 树上的 canonical slot 串（例 A：256 / 512 个；例 B：C 的 1200..1455）
         new_indices = self.path_device_indices(new_last_node)
         new_prefix_len = result.prefix_len
         assert req.kv.cache_protected_len <= len(new_indices) + self.page_size - 1, (
@@ -1243,11 +1489,17 @@ class UnifiedRadixCache(BasePrefixCache):
         assert new_prefix_len <= len(new_indices), (
             f"{new_prefix_len=}, {len(new_indices)=}"
         )
+        # ── ⑩ 把请求的 req_to_token 改绑到树上的 canonical 位置 ──────────────
+        #   只改 [cache_protected_len, len(new_indices)) 这一段（之前已共享的前缀不动）。
+        #   ★ 这一步就是"去重"：请求原来自己那份重复页，之后会被 insert 的
+        #     FreeDeviceKV action 释放掉（不是在这里 free）。
+        #   例 B：req_to_token[B, 0:256] 从 900..1155 改成 1200..1455（C 的页）
         self.req_to_token_pool.write(
             (req.kv.req_pool_idx, slice(req.kv.cache_protected_len, len(new_indices))),
             new_indices[req.kv.cache_protected_len :],
         )
 
+        # ── ⑪ 换锁：从旧叶子挪到新叶子（只动引用计数，不动数据）──────────────
         self.unlock(req.lock)
         # Opt-in: leave the matched-prefix mamba evictable during decode (it is
         # already COW'd to the request's own slot, never read from this node again).
@@ -1264,11 +1516,16 @@ class UnifiedRadixCache(BasePrefixCache):
             ),
         )
 
-        # Update req fields
+        # ── ⑫ 更新请求账本：保护长度前进到"树真正拥有"的长度 ─────────────────
+        #   ★ 这一行是 release_kv_cache 只 free "尾巴"的原因（见 common.py:【④】）：
+        #     之后 [0, cache_protected_len) 归树所有，请求无权再释放。
+        #   例 A：chunk1 后 0→256，chunk2 后 256→512（尾巴 512..600 仍归请求）
         req.kv.cache_protected_len = len(new_indices)
-        req.last_node = new_last_node
+        req.last_node = new_last_node     # 下次插入/淘汰从从这里继续
 
-        # cleanup
+        # ── ⑬ 组件清理：把"这次没进树的临时数据"收尾 ─────────────────────────
+        #   例如 MAMBA 的 ping-pong 槽位、压缩家族未凑满一组的半块等；
+        #   is_finished=True 时还要把组件状态交接给树（不 fork）。
         for comp in self._components_tuple:
             comp.cleanup_after_caching_req(
                 req,
@@ -1277,6 +1534,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 insert_params=insert_params,
             )
 
+        # ── ⑭ 流式会话：结束的请求把"叶子引用"登记到会话，供后续同会话请求复用 ──
         if self.enable_session_radix_cache and is_finished:
             from sglang.srt.managers.schedule_batch import FINISH_ABORT
 
@@ -1325,6 +1583,12 @@ class UnifiedRadixCache(BasePrefixCache):
     def _apply_cache_actions(
         self, actions: list[CacheAction | ComponentAction]
     ) -> None:
+        """按顺序应用一整批 action，并**就地消费**（防止被重复应用）。
+
+        用 reverse + pop + finally(reverse) 的写法是为了：
+          · 正常路径按原顺序消费；
+          · 中途抛异常时，把剩余元素按原顺序还原，交给上层的 finally 再排干。
+        """
         # Apply and consume one at a time: a spent list cannot be double-applied.
         actions.reverse()
         try:
@@ -1334,11 +1598,17 @@ class UnifiedRadixCache(BasePrefixCache):
             actions.reverse()
 
     def _apply_cache_action(self, action: CacheAction | ComponentAction) -> None:
-        # Component actions route to their component class; the rest are
-        # cache-owned and handled here by type.
+        """单个 action 的分派器 —— 树把"要做的副作用"全部外化成 action，在这里落地。
+
+        ★ 与 KV 生命周期直接相关的只有两类：
+            BackupKV      → L1→L2 备份（本文件 8·2 的入口）
+            FreeDeviceKV  → 释放设备页（去重/淘汰后的回收）
+        """
+        # 组件动作交给组件类自己处理（SWA / Mamba / 压缩家族各有各的池）
         if isinstance(action, ComponentAction):
             self.components[action.component_type].apply_component_action(action)
         elif isinstance(action, ReplaceWriteThroughOnNodeSplit):
+            # 节点被切分时，把"待 write_through 的 ack"转移到新节点上
             self._replace_pending_write_through_node(
                 action.ack_id,
                 action.old_node_id,
@@ -1351,14 +1621,18 @@ class UnifiedRadixCache(BasePrefixCache):
                     [action.new_node_id, action.new_child_node_id],
                 )
         elif isinstance(action, FreeDeviceKV):
-            # tree values are page-aligned copies of a kv row: page-exact segments
+            # 树里的 value 是"按页对齐的 kv 行副本"，所以可以按页精确 free
             for indices in action.indices:
                 self.token_to_kv_pool_allocator.free_segment(indices, start_pos=0)
         elif isinstance(action, FreeDeviceKVFullOnly):
+            # 只释放 full-attention 部分（SWA 已被墓碑化的场景）
             for indices in action.indices:
                 self.token_to_kv_pool_allocator.free_full_segment(indices, start_pos=0)
         elif isinstance(action, BackupKV):
+            # ★★ L1→L2 的触发点（write_through / write_through_selective）
+            #    在这条路径上：insert 的某一步产生了 BackupKV → 这里真的去备份。
             if self.linker is not None:
+                # 外部 linker 模式（Mooncake/UMBP 直连）走它自己的 offload
                 self.linker.offload_nodes(action.node_ids)
             else:
                 self._execute_and_commit_kv_backup(action)
@@ -1632,7 +1906,23 @@ class UnifiedRadixCache(BasePrefixCache):
     def _execute_and_commit_kv_backup(
         self, action: BackupKV, write_back: bool = False
     ) -> int:
-        """Run a backup action top-down, stopping at the first failed backup."""
+        """执行一个 BackupKV 动作：自上而下逐个节点备份，遇到失败即停。
+
+        一次动作可能覆盖**多个节点**（一条 BackupKV 链是 parent-before-child），
+        对每个节点做四件事：
+          ① build_backup_spec   取出该节点要搬的 device slot（KV + 各组件 + sidecar）
+          ② _execute_kv_backup  分配 host 槽并发起 D2H（→ controller.write，进 write_queue）
+          ③ commit_backup       把 host_indices 记回树（之后淘汰/回载都靠它）
+          ④ track_write_through 记 ack（等 flush 提交后才算真正在飞）
+
+        ★ 注意 ② 只是【入队】：真正提交给 L2TransferEngine 的是后面的
+          Scheduler.process_batch_result → flush_pending_backups → start_writing()。
+          这就是 8·2 里"insert 之后立刻备份"实际是两步的原因。
+
+        write_back=True 表示这次是【淘汰前备份】（evict_for_alloc 的 barrier 调用），
+        此时不加树锁 —— 节点马上就要被丢掉了。
+        """
+        # buffer 模式：完全不走 host 备份，只入队一个 intent，顺序由 FIFO 保证。
         if self.buffer_pipeline is not None:
             # Buffer mode bypasses the host-backup contiguity below: nothing
             # is ever host-backuped here. Contiguity comes from end-to-end
@@ -1643,22 +1933,26 @@ class UnifiedRadixCache(BasePrefixCache):
             return 0
         written = 0
         for node_id in action.node_ids:
+            # ① 该节点要搬什么：KV 主值 + 各压缩组件的 transfer 描述 + sidecar 指针
             device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
-            # Overlapping chain actions may revisit nodes with Full KV already
-            # backed up. Skip only when no transfer remains.
+            # 链上可能重复访问已备份过的节点；只有在"没有剩余搬运"时才跳过。
             if device_value.numel() == 0 and not comp_xfers:
                 continue
             sidecar_xfers = self._build_backup_sidecar(device_value, comp_xfers)
+            # ② 分配 host 槽 + 发起 D2H（进 write_queue，flush 时才真正提交）
             host_indices = self._execute_kv_backup(
                 node_id, device_value, comp_xfers, sidecar_xfers
             )
             if host_indices is None:
-                return 0
+                return 0          # host 空间不足 → 整条链停下（宁可少备份，不留半截状态）
+            # ③ 把 host 位置记回树：此后该节点视为"host 上有一份"
             self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
             lock_params = None
             if not write_back:
+                # write_through：节点还要继续用 → 加锁防止被淘汰
                 lock_params = self.inc_lock_ref(node_id).to_dec_params()
             publish_node_ids = self._backup_publish_node_ids(node_id, comp_xfers)
+            # ④ 记 ack：等 flush 提交、完成后再放开（见 _finish_write_through_ack）
             self._track_write_through_node(
                 node_id, lock_params, publish_node_ids=publish_node_ids
             )
@@ -1686,7 +1980,18 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def _execute_kv_backup(self, node_id, device_value, comp_xfers, sidecar_xfers):
-        """Execute Backup action."""
+        """Execute Backup action.
+
+        ★【KV 四级生命周期 · L1 → L2】device HBM → host 池的唯一入口。
+
+          触发：device 侧 radix 节点即将被淘汰（或 write_through 策略要求立刻备份）。
+                一旦 free 就不可恢复，所以必须在淘汰【之前】把数据搬走。
+          去向：anchor 池（KV）+ 各压缩家族（comp_xfers）+ sidecar（indexer 等）。
+          执行：cache_controller.write(...) → write_queue → start_writing()
+                → L2TransferEngine.submit_device_to_host()（后台线程，按【页】搬）
+          注：flush=False 是让下一次 flush 把多个待备份节点合并成一次搬运。
+          逆过程见 load_back()（L2 → L1，配合 wait_layer_transfer 的层事件）。
+        """
         kv_tokens = len(device_value)
         anchor_entry = self.cache_controller.mem_pool_host.anchor_entry
         if (
@@ -1851,7 +2156,17 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.dec_host_lock_ref(node_id, host_anchor_params)
                 return False
 
-        # Load H→D
+        # ★【KV 四级生命周期 · L2 → L1】host 池 → device HBM（本函数 = load_back 的执行段）。
+        #
+        #   触发：前缀在 L2 命中、且这次 forward 真的要用它（否则不必搬回）。
+        #   前置：先确保 device 有地方（上面 evict_for_alloc），否则搬回来也没处放。
+        #   执行：cache_controller.load(...) → load_queue → start_loading()
+        #         → L2TransferEngine.submit_host_to_device()（后台线程，按【页】搬）
+        #
+        #   ★ 关键契约：搬运按【层】切片提交，每完成一层就打一个 LayerDoneCounter 事件；
+        #     计算侧必须 pool.wait_layer_transfer(layer_id) 等它 —— 这也是 LayerSplit
+        #     第 2 轮广播（从 owner 的持久 buffer 拷页）能读到"回载后"内容的前提。
+        #   逆过程见 _execute_kv_backup()（L1 → L2）。
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
         device_indices = self.cache_controller.load(
@@ -1932,6 +2247,14 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus
     def write_backup_storage(self, node_id: NodeId) -> None:
+        """★【KV 四级生命周期 · L2 → L3】host 池 → storage backend（磁盘/远端）。
+
+          与 L1→L2 的本质差别：L3 用【内容 hash】寻址（spec.hash_value / prefix_keys），
+          不认页号或 slot —— 所以同一个前缀在 L3 只存一份，与 L2 的"页"没有对应关系。
+          执行：cache_controller.write_storage(...) → backup 队列
+                → backup_thread_func() → storage_backend.batch_set_v2()
+          逆过程见 controller.prefetch()（L3 → L2：先 batch_exists 再 batch_get_v2）。
+        """
         if not self.enable_storage or self.cache_controller is None:
             return
         spec = self.tree_core.build_storage_backup_spec(

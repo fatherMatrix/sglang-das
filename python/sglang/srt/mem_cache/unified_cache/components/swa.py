@@ -410,18 +410,53 @@ class SWAComponent(TreeComponent):
         return reversed(segments)
 
     def _clip_to_window(self, *, node, start, end, window_start, cache_actions):
+        """把"节点 key 覆盖的那一段"里【还在窗口内】的部分裁出来；必要时把节点劈成两个。
+
+        ── 三个量的坐标系（混了就理解不了这段代码）────────────────────────
+            window_start（= params.get_evicted_seqlen(SWA)，记作 E）
+                【全局】token 位置；[0, E) 的 SWA 槽位已经还给池子（页对齐）
+            start / end
+                【全局】token 位置；本节点 key 覆盖 [start, end)
+            live_start - start
+                【节点内】偏移；_split_node 要的是它，不是全局位置
+
+        ── 判定 ────────────────────────────────────────────────────────
+            live_start = max(start, E)
+
+            live_start >= end   → 整个节点都在 E 之前（全作废）
+                                  ⇒ return None，什么都不写；节点本身即墓碑
+            live_start == start → 整个节点都在 E 之后（全有效）
+                                  ⇒ 不切，调用方给整段写 value
+            start < E < end     → E 落在节点中间
+                                  ⇒ 在【节点内偏移 E-start】处劈一刀
+
+        ── 劈完是什么样 ────────────────────────────────────────────────
+            new_node（父，新分配） key = [start, E)      component[SWA].value = None  ← 墓碑
+            child    （子，原对象） key = [E, end)       component[SWA].value = 真实 slot ← live
+            （_split_node 里：new_node.key = child.key[:split_len]；
+                              child.key    = child.key[split_len:]）
+
+        为什么要劈而不是"只写后半段"：节点的 value 与 key 是一一对应的数组，
+        "半段有 value、半段没有"在树里无法表示；而 value=None 正是墓碑的判定条件，
+        混着写会让命中方误判"这段 SWA 完整"。劈开后语义干净：父墓碑、子 live。
+        """
+        # 已经有 value 的节点不用处理（本组件只负责"首次写入"）
         if node.component_data[self.component_type].value is not None:
             return None
+        # 墓碑边界必须页对齐：否则切出来的节点长度不是整页，后续按页搬运会错位
         assert window_start % self.tree_core.page_size == 0, (
             f"{self.component_type}: swa_evicted_seqlen must be page-aligned, {window_start=}"
         )
         live_start = max(start, window_start)
+        # 整段都作废：不写 value，节点保持墓碑
         if live_start >= end:
             return None
+        # E 落在节点中间：在节点内偏移 (live_start - start) 处劈成父子两段
         if live_start > start:
             _, action = self.tree_core._split_node(node.key, node, live_start - start)
             if action is not None:
                 cache_actions.append(action)
+        # 返回 live 段的起点（全局），调用方从这里开始写 value
         return live_start
 
     def _publish_window(self, *, node, cache_actions):
@@ -961,29 +996,134 @@ class SWAComponent(TreeComponent):
         token_ids_len: int,
         is_finished: bool,
     ) -> Optional[int]:
+        """SWA 组件在 insert 前的"表态"：**填两个字段 + 可能截断长度**。
+
+        文件签名约定（见 base.py 的同名方法）：
+            return None  → 不表态，用全长
+            return int   → 本轮只插到这么长（effective_cache_len 取各组件 min）
+
+        它只做三件事，**不碰任何数据**（KV 早在 forward 里写好了）：
+
+          ┌─ ① 墓碑边界   evicted_seqlen
+          │    把"这段 SWA 已被驱逐/捐赠"的长度抄进 InsertParams。
+          │    插入时这段只写【墓碑】而不是 live SWA —— 否则会把已经还掉的
+          │    滑窗 KV 重新当成有效数据，别人命中后读到空洞。
+          │
+          ├─ ② 强制建叶   force_leaf_creation
+          │    DSV4 的 prompt 捐赠要求"即使前缀已存在也建一个新叶子"，
+          │    且该叶子是 full-only（SWA 全墓碑）。
+          │
+          └─ ③ 分支点     swa_branching_seqlen
+               含义（base_prefix_cache 的字段注释）："如果存在 SWA 窗口，
+               最长能 page 对齐命中到哪个位置"。
+               直觉：多个请求共享前缀后在某个位置分叉，分叉点**之后**的
+               SWA 只属于当前请求自己（它的滑窗覆盖的是自己那条分支），
+               拿去和树里共享没有意义 → 本次只插到分叉点为止。
+
+        ── 什么是"分支点"：FULL 的命中边界 vs SWA 的命中边界 ──────────────
+          ★ 方向先记清：**SWA 保留的是"后面"——最后 W 个 token（尾部窗口）**。
+            前面的 SWA 早被 free_out_of_window_slots 还掉，节点上只剩墓碑
+            （长度还在、KV 没了）。所以"live 在前"是错的，live 永远在尾部。
+
+          典型情形（不截断，绝大多数路径走这里）：
+
+              token :  0 1 2 3 | 4 5 6 7 | 8 9 10 11 | 12 …
+              FULL  :  |<----------- 命中 12 --------->|
+              SWA   :  |← 已还（墓碑） →|← live（最后 8 个）→|
+                                                  ↑ 两边都到 12
+              ⇒ aligned(12) > 12 为假 ⇒ branching = None ⇒ 本方法 return None
+
+          branching 出现的情形，代码注释原文是
+          "Full KV may extend beyond the latest reusable SWA window"：
+              full_kv_hit_length（FULL 能拿到的最长前缀，可能含 host 部分）
+                > device_prefix_len + host_hit_length（本次 match 实际落地的边界）
+              ⇒ branching_seqlen = 页对齐(full_kv_hit_length)
+          它的含义只是：**"FULL 比本次落地边界多出来的那段，从哪开始"** ——
+          插入时不能假装 SWA 也覆盖了那一段。
+
+          ★ 真正截断的判据（下面 ③-b）：只有 branching > cache_protected_len
+            （即"这段在树已拥有部分之外"）才截断；否则返回 None。
+            插入完成后 commit_insert_component_data 会算
+              result.swa_branch_inserted = (len(key) >= branching)
+            表示"本次插入有没有跨过这个边界"。
+        """
+        # ── ① 墓碑边界（evicted_seqlen）：把"已作废的前 N 行"告诉树 ─────────
+        #
+        #   先说 evicted_seqlen 是什么：
+        #     req.kv.component_evicted_seqlens[SWA] = N
+        #     含义：本请求的 SWA 在位置 [0, N) 上的【槽位已经被释放】了
+        #           （不是"没算过"，是"算过但已经把池子还回去了"）
+        #
+        #   谁在推进这个数（它不是插入时才产生的）：
+        #     free_swa_out_of_window_slots（common.py:72）
+        #       每次 insert 前都会调用（checkpoint_into_tree 的 ④ 步）
+        #       条件：pre_len - window >= evicted + 1（历史够长，窗口外才有可丢的）
+        #       动作：new = page_align_floor(pre_len - max(window, page_size))
+        #             free_swa_segment(req_to_token[evicted:new], start_pos=evicted)
+        #             req.kv.set_evicted_seqlen(SWA, new)
+        #     ⇒ 所以【还没结束的请求也会有一段被驱逐】：
+        #       chunked prefill 每段之后都会做一次，滑窗之外的槽位对谁都没用了，
+        #       早点还掉省内存。
+        #
+        #   时间线（一个 prefill 分 3 个 chunk，窗口 W）：
+        #     chunk1 算完 → insert 前：pre_len=300, 300-W>0 → 释放 [0, 300-W)
+        #                   evicted_seqlen 前进到 300-W
+        #     chunk2 算完 → insert 前：又释放一段 → evicted_seqlen 继续前进
+        #     ...
+        #     于是插入时【前段是墓碑、只有尾部窗口附近是 live】
+        #
+        #   树拿到这个数之后做什么（消费点）：
+        #     swa._clip_to_window（:412）：
+        #         live_start = max(start, window_start)
+        #         live_start >= end  → 整段都是墓碑 → 这段【不写 SWA value】（value 保持 None）
+        #         live_start >  start → 在 live_start 处【把节点劈开】：
+        #                               前半段不带 SWA（墓碑），后半段才写 live SWA
+        #     ⇒ 所以"墓碑"在数据上的表示就是 **component_data[SWA].value is None**，
+        #       节点的 key 长度照旧（仍参与前缀匹配），只是没有 KV。
+        #
+        #   ★ 不抄这个数会怎样（静默错误，不报错）：
+        #       树会以为 [0, N) 的 SWA 还在 → 给节点写上 value →
+        #       后来的请求命中这个节点，以为 SWA 可用 → 直接去读那批槽位 →
+        #       而那些槽位早已被 free 并分配给别人 → 读到【别人的 KV】。
         # Unfinished requests can already have an SWA-evicted prefix; preserve
         # that boundary so insertion creates a tombstone instead of live SWA KV.
         insert_params.set_evicted_seqlen(
             self.component_type, req.kv.get_evicted_seqlen(self.component_type)
         )
+        # ── ② 强制建叶：DSV4 prompt 捐赠等场景要求"无论如何新开叶子" ────────
         insert_params.force_leaf_creation = getattr(
             req, "force_radix_leaf_creation", False
         )
 
+        # ── ③-a 混合 SSM 模型：让 MambaComponent 说了算 ─────────────────────
+        #    原因：SSM 的 checkpoint 必须挂在**精确的 token 前缀**上，
+        #    若 SWA 先截断，mamba 状态与前缀就对不上了。所以这里直接弃权。
         # A recurrent checkpoint must stay attached to its exact token prefix.
         # Let MambaComponent select the insertion length for hybrid caches.
         if self.cache.is_mamba_enabled:
             return None
 
+        # ── ③-b 没有分支点，或分支点落在"已保护前缀"之内 → 不截断 ──────────
+        #    cache_protected_len = 树里已经拥有的长度；
+        #    分支点 <= 它 意味着"分叉发生在树已有的部分"，本次新增的尾巴
+        #    本来就不受分叉影响，无需限制。
         branching_seqlen = req.swa_branching_seqlen
         if branching_seqlen is None or branching_seqlen <= req.kv.cache_protected_len:
             return None
 
+        # ── ③-c 真要截断：长度 = 分支点（EAGLE 的 key 要 +1）───────────────
+        #    EAGLE 的 key 是 bigram：N 个 bigram 覆盖 N+1 个 token，
+        #    所以"覆盖到第 branching_seqlen 个 token"要 +1 个 bigram。
         # An EAGLE key with N bigrams spans N + 1 raw tokens.
         effective_cache_len = branching_seqlen + int(self.tree_core.is_eagle)
+        # 分支点比本次可插的总长还大 → 截了也没有意义，维持全长。
         if effective_cache_len > token_ids_len:
             return None
 
+        # ── ③-d 把边界写回 InsertParams ───────────────────────────────────
+        #    commit_insert_component_data 用它判断
+        #    result.swa_branch_inserted = len(key) >= branching_seqlen
+        #    （本次插入是否跨过了分叉点，决定后续 SWA 保留/裁剪策略）。
         # Record the logical SWA branch boundary for insertion.
         insert_params.swa_branching_seqlen = branching_seqlen
         return effective_cache_len

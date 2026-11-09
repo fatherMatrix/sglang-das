@@ -2043,32 +2043,175 @@ class Scheduler(
     @DynamicGradMode()
     def event_loop_overlap(self):
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
+        # ==================================================================
+        # 【event_loop_overlap 总览】Scheduler 进程的主循环 —— 非 PD 部署（NULL 模式）版
+        #
+        #   谁调它：run_scheduler_process() 末尾的 _dispatch_event_loop_once() 按
+        #     disaggregation_mode / pp_size / enable_overlap 三件事选具体变体：
+        #       NULL      + overlap      → 本函数
+        #       NULL      + 非 overlap   → event_loop_normal         （同步版）
+        #       NULL      + PP>1         → event_loop_pp
+        #       PREFILL   + overlap      → event_loop_overlap_disagg_prefill
+        #                                  （disaggregation/prefill.py）
+        #       DECODE    + overlap      → event_loop_overlap_disagg_decode
+        #                                  （disaggregation/decode.py）
+        #       （另有 pdmux / mlx 变体）
+        #   ★ 所以 V4.1 的 PD 分离部署里，P 走 _disagg_prefill 版、D 走 _disagg_decode 版；
+        #     它们与本函数【同构】（同样有 result_queue / pop_and_process /
+        #     ingest_requests / run_batch / 采样延后），只是额外穿插 PD 队列：
+        #     P 侧 bootstrap 与 transfer 回执、D 侧 prealloc 与 decode queue。
+        #     读代码时按"同一骨架 + 几个 PD 钩子"来理解，不要以为是两套逻辑。
+        #
+        #   一轮它调谁（顺序即代码顺序）：
+        #     ingest_requests                收新请求进 waiting_queue
+        #     get_next_batch_to_run          组批。开头会做两件事：
+        #                                    process_pending_chunked_abort()
+        #                                    + _process_hicache_events() —— 后者把
+        #                                    HiCache 的写穿/回载完成情况收账
+        #                                    （组内 MIN），所以本轮组批看到的是
+        #                                    "已结算"的池状态
+        #     run_batch                      下发：tp_worker.forward_batch_generation
+        #                                    → model_runner.forward → 模型（异步）
+        #     process_batch_result           结算【上一轮】：追加 output_ids、判停、写穿
+        #     launch_batch_sample_if_needed  采样（必须晚于上一轮结果处理）
+        #
+        #   "overlap" 叠的到底是什么（本函数唯一要理解的点）：
+        #
+        #     时间 →  │ 第 N 轮                            │ 第 N+1 轮
+        #     CPU     │ 组批N → 下发N → 结算N-1             │ 组批N+1 → 下发N+1 → 结算N
+        #     GPU     │              └──── 算 N ────────────┘
+        #              ↑ run_batch 只是把 kernel 排进流（不等算完），
+        #                所以 CPU 立刻转去结算上一轮 —— CPU 的"收结果/采样/判停"
+        #                与 GPU 的"算这一轮"重叠。
+        #
+        #   三条约束（后面代码里的注释都是它们的体现）：
+        #     · batch 必须复制进队列：下一轮会就地 filter/merge 同一个对象，
+        #       不复制就把"当时那一批"改掉了；
+        #     · 有些 batch 不能流水（图捕获、PP、split prefill 等），
+        #       由 is_disable_overlap_for_batch() 判定 → 当场同步吃掉上一轮；
+        #     · 采样必须延后：语法 / 惩罚 / stop 串依赖上一轮解出的 token。
+        # ==================================================================
+        # 一级流水缓冲：存"已下发、还没取结果"的 batch 快照。
+        #   本函数里长度最多 1 —— 本轮 append，下一轮开头或结尾必定 pop。
+        #   （PD prefill 变体不同：它允许最多两个 forward 在飞，见
+        #     disaggregation/prefill.py 的 waiting_for_batch_result。）
         self.result_queue: Deque[
             Tuple[ScheduleBatch, Union[GenerationBatchResult, EmbeddingBatchResult]]
         ] = deque()
 
         def pop_and_process():
             # Process the results of the last batch
+            # ↑ 取出最早进队的那一批并结算。因为队列长度 <= 1，实际就是"上一轮"。
+            #   结算内容：把 logits/next_token 落回每个 Req、判停、触发 HiCache 写穿。
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
 
         while True:
+            # 优雅退出：收到信号后不再接新活；当前这一轮跑完才 break，
+            #   避免把已下发的 forward 丢在流上（显存/Event 泄漏）。
             if self.gracefully_exit:
                 break
 
             # Receive requests
+            # 收请求：tokenize 完的进 waiting_queue，abort 的直接清掉。
+            #   注意这里【不与 GPU 同步】，纯 CPU 队列操作 —— overlap 的前提。
             self.ingest_requests()
+            # 引擎暂停（权重更新 / 显存重配等）：只记录状态，不推进 batch。
+            #   ★ 必须 continue 而不是跳过组批继续跑：暂停时所有 rank 都不许
+            #     产生新的集合通信，否则会与暂停方的集合通信错位。
             if self._engine_paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
             # Get the next batch to run
+            # ════════════════════════════════════════════════════════════
+            # 组批。先给五个名词，后面几行都要用到：
+            #   · waiting_queue —— 已 tokenize、还没 prefill 的请求（新请求入口）
+            #   · 正在 prefill 的 —— 【没有独立队列】：它们就是本轮下发的那个
+            #                      ScheduleBatch.reqs（overlap 下这个批同时挂在
+            #                      result_queue 里等结算）。分块 prefill 这一轮没算完
+            #                      的那一个请求，额外挂在 self.chunked_req 上，
+            #                      下一轮从它的 extend_end 继续
+            #   · running_batch —— 已经 prefill 完、正在逐步 decode 的请求集合
+            #   · last_batch    —— 上一轮实际下发的批；overlap 下它的结果还没结算
+            #   · 结算          —— 把"异步任务已完成"这件事收账（见下面 ①）
+            #
+            # ① 为什么组批开头要先收 HiCache 事件（_process_hicache_events）
+            #    HiCache 有两条异步搬运：
+            #      · 写穿（write-through）：device KV → host，L1→L2，走 D2H 流
+            #      · 回载（load_back）    ：host KV → device，L2→L1，走 H2D 流
+            #    两者都由 cache_controller 异步跑，完成情况靠"逐层计数器"回报，
+            #    这里就是每轮开头把它们收一次账 —— 这就是"结算"。
+            #    ★ 不先结算会怎样：这一轮会按旧账组批。例如以为某些 slot 还被
+            #      在飞的 D2H 占着而不敢用（浪费），或以为回载没完成而重复提交。
+            #    ★ 为什么必须在【所有 rank 上算出同一个结论】：KV 池每个 rank 一份，
+            #      写穿/回载各 rank 各自提交、各自完成，但"这批请求能不能跑"
+            #      必须所有 rank 一致，否则各 rank 组出不同的批 → 集合通信的
+            #      参与者/顺序不一致 → 挂死。所以池里用 MIN 归约：
+            #      只有"最慢的那个 rank 也完成了"，才算完成。
+            #      （tree_cache.check_hicache_events → _sync_hicache_ready_counts
+            #        里那句 all_reduce(..., MIN)。）
+            #
+            # ①' 顺带回答一个常见疑问：组批为什么不交给"中控"，而是每 rank 各算？
+            #    因为组批依赖的状态本来就在本地：KV 池空闲 slot 数（allocator）、
+            #    radix 前缀树、HiCache 完成计数。把这些集中到中控，每轮组批都要
+            #    多一次往返；而且组批在关键路径上，集中化会直接吃掉 overlap
+            #    （CPU 组批与 GPU 计算重叠）的收益，还多一个单点瓶颈。
+            #    一致性靠的是【同输入 + 确定性算法】，不是"协商"：
+            #      · 输入同：请求列表由 ingest_requests 广播而来，顺序也一致；
+            #      · 状态同：每 rank 的分配/释放序列相同（同一批、同一批 loc），
+            #        所以 allocator.available_size() 在各 rank 是同一个数；
+            #      · 算法确定：按 waiting_queue 顺序遍历、同样的预算与 break 条件，
+            #        不引入随机性或墙钟时间（超时判定被限定为代表 rank）。
+            #    凡是"天然可能不一致"的地方，都显式拉齐：
+            #      · 超时 abort   → 只由代表 rank 算，再广播（_poll_timeout_aborts）
+            #      · HiCache 完成 → MIN 归约（上面 ①）
+            #      · DP 组之间    → MLPSyncBatchInfo 的 MIN 归约（num_tokens 取最小）
+            #    这也是本函数开头必须先 _process_hicache_events 的深层原因：
+            #    先把"事实"对齐，再做本地决策。
+            #
+            # ② 为什么返回值是 NextBatchPlan 而不是一个 batch
+            #    NextBatchPlan（schedule_batch.py，msgspec.Struct）只有两个字段：
+            #      · batch_to_run  : Optional[ScheduleBatch]  这一轮要下发的批
+            #                        （None = 本轮空转）
+            #      · running_batch : ScheduleBatch            组批后"正在 decode 的集合"
+            #    两个都是【批对象】，不是张量。ScheduleBatch 的关键字段如下，
+            #    记 b = 请求数（batch_size()），T = 本批新增 token 总数 = Σ extend_lens：
+            #      reqs              : List[Req]    长度 b
+            #      req_pool_indices  : [b]  int64   每个请求占 req_to_token_pool 的第几行
+            #      seq_lens          : [b]  int64   每请求总长（历史 + 本批）
+            #      extend_lens       : List[int]    长度 b，本批每请求新增多少 token
+            #      prefix_lens       : List[int]    长度 b，命中前缀长度（可复用的历史）
+            #      input_ids         : [T]  int64   ★ 按 token 摊平，不是 [b]
+            #      positions         : [T]  int64
+            #      out_cache_loc     : [T]  int64   每个 token 要写到哪个 KV slot
+            #      extend_num_tokens : int          = T（标量）
+            #      forward_mode      : ForwardMode  extend(prefill) / decode / idle
+            #      sampling_info     : SamplingBatchInfo  采样参数（批量化的）
+            #    ★ decode 批里每请求正好 1 个 token，于是 T == b，两者形状看着一样；
+            #      prefill 批里 T 可以远大于 b（b 个请求的新 token 首尾拼在一起）。
+            #    ★ 字段声明处 out_cache_loc 的注释写的是 "[b]"，那只对 decode 成立；
+            #      prefill 下它由 alloc_for_extend() 返回，长度是 [T]。
+            #    组批内部会就地改 running_batch：把 last_batch 里已完成的请求
+            #    剔掉（filter_batch）、把新 prefill 完的请求并进来（merge_batch）。
+            #    ★ 注意时序：prefill 完的请求【不是】立刻进 running_batch —— 它先随
+            #      那一轮下发的批留在 last_batch 里，等下一次 get_next_batch_to_run
+            #      才被 merge_batch 并进 running_batch（scheduler 里两处
+            #      running_batch.merge_batch(...)：一处合并 prefill 批，一处合并
+            #      hisparse 转来的 decode 批）。
+            #    ★ "就地"是关键：这些方法改的是 self，不返回新对象。所以这一轮
+            #      下发时的 batch 与下一轮组批时看到的可能是同一块内存 ——
+            #      这正是下面 result_queue 里必须 batch.copy() 的原因。
+            # ════════════════════════════════════════════════════════════
             plan = self.get_next_batch_to_run(
                 running_batch=self.running_batch, last_batch=self.last_batch
             )
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
             self.cur_batch_for_debug = batch
+            # 本批能不能与上一轮流水？不能的情况：图捕获阶段、PP / split prefill、
+            #   要求严格同步的批（例如需要立刻知道结果才能继续组批）等。
+            #   ★ 判定用的是"当前批 + 上一批"两个对象：有些冲突只发生在特定组合上。
             disable_overlap_for_batch = self.is_disable_overlap_for_batch(
                 batch, last_batch=self.last_batch
             )
@@ -2076,10 +2219,14 @@ class Scheduler(
             # If we do not need to overlap the current batch with the last batch,
             # we can process the last batch immediately.
             if disable_overlap_for_batch:
+                # 放弃流水的批：先同步吃掉上一轮结果，再下发本批。
+                #   这一步把流水退化成 event_loop_normal 的行为 —— 顺序正确性优先。
                 pop_and_process()
                 # Opportunistic flush at the disable_overlap sync boundary:
                 # forward_stream is idle (prev forward drained, next not launched),
                 # so `_flush`'s non-urgent guard compacts freely. Sync-free, best-effort.
+                # ↑ 只有在"上一轮已排空、本批还没下发"的这个窗口里，forward_stream
+                #   才是空闲的，此时整理显存不需要任何同步 —— 所以顺手做一次。
                 if self.enable_unified_memory:
                     try:
                         self.token_to_kv_pool_allocator.flush_opportunistic()
@@ -2088,32 +2235,54 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
+                # 下发本批（异步）：run_batch 内部会做
+                #   forward_batch_generation → model_runner.forward → 模型层循环。
+                #   ★ 它【不等 GPU 算完】，只保证 kernel 已排进 forward_stream。
                 batch_result = self.run_batch(batch)
                 # Fence result processing behind this forward's shared reads.
+                # WAR 屏障：本批 forward 与自己"共享输入缓冲"的读还没结束时，
+                #   不能让后续的写（下一批的输入/采样）覆盖这些缓冲。
+                #   典型受害者：CUDA graph 的静态 input buffer、DSpark 的 aux 缓冲。
                 self._apply_war_barrier()
+                # 入队的是 batch 的【副本】：下一轮 get_next_batch_to_run 会就地
+                #   filter/merge 同一个 batch 对象，若存引用，结算时看到的就不是
+                #   "当时那一批"了（长度、req 集合都变了）。
                 self.result_queue.append((batch.copy(), batch_result))
             else:
+                # 空批：没有可跑的请求。标记空闲，供 on_idle 与指标使用；
+                #   注意此时不进 result_queue，所以不会影响上一轮的结算。
                 batch_result = None
                 self._sched_idled = True
 
             # Process the last batch
             if self.last_batch:
                 if not disable_overlap_for_batch:
+                    # ★ 重叠就发生在这一行：本批已经下发到 GPU，CPU 现在才去结算
+                    #   上一轮的结果。若本批被判定不能流水，上面已经提前结算过了。
                     pop_and_process()
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
+                # 只有"上一轮也没有 + 本轮也没有"才是真空闲：此时做自检、
+                #   重初始化一些随负载变化的状态（不会与任何在飞 batch 冲突）。
                 self.on_idle()
 
             # Run sample of the current batch
             # It depends on the result of the last batch (e.g., grammar), so we run it after the last batch is processed.
+            # 采样必须晚于"上一轮结算"：语法约束、重复惩罚、stop 串都可能依赖
+            #   上一轮解出的 token。所以这里是"先结算 N-1，再采样 N"。
+            #   采样本身也是异步下发（把 kernel 排进采样流），不是同步取回。
             if self.is_generation:
                 self.launch_batch_sample_if_needed(batch_result, batch)
 
             # Update last_batch
+            # 交给下一轮：get_next_batch_to_run 用它做 prefill→decode 的 merge/filter，
+            #   也是"上一轮结果在哪里结算"的依据。
             self.last_batch = batch
 
+            # 调试开关：忙时逐轮做显存/引用不变量自检（生产默认关闭）。
             if envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get():
                 self.invariant_checker.self_check_during_busy()
+                # 调试开关：忙时逐轮做显存/引用不变量自检（生产默认关闭）。
 
     def is_disable_overlap_for_batch(
         self, batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
@@ -2173,8 +2342,61 @@ class Scheduler(
         The one place a new per-iteration input source belongs; the return
         value exists for the pipeline stages that relay requests onward.
         """
+        # ==================================================================
+        # 【ingest_requests 总览】每轮循环的"唯一输入口"：拉取 + 广播 + 分派
+        #
+        #   为什么必须"唯一"（docstring 最后一句的真正含义）：
+        #     组批是各 rank【各自独立】做的，但集合通信的参与者与顺序必须一致
+        #     → 前提是所有 rank 看到【同一份、同一顺序】的请求列表。
+        #     某个 rank 少收一条、或多收一条、或顺序不同，都会让各 rank 组出
+        #     不同的批 → 集合通信错位 → 挂死。
+        #     所以任何"每轮新输入源"（新协议 / 新队列 / 新控制消息）都必须加在
+        #     这里，而不是加到组批逻辑里。
+        #
+        #   三个动作：
+        #     ① 拉取：只有"代表 rank"（pp_rank=0 且 attn_tp_rank=0 且
+        #        attn_cp_rank=0）真的读 zmq；其余 rank 拿到 None
+        #        （见 SchedulerRequestReceiver._pull_raw_reqs）
+        #     ② 广播：同一次广播把"代表 rank 收到的请求"与"各 rank 自己判定的
+        #        abort（local_reqs）"一起发出去，省掉一次额外的集合通信
+        #        （见同一文件的 _broadcast_reqs_across_ranks）
+        #     ③ 分派：process_input_requests() 按类型走 TypeBasedDispatcher：
+        #        · 生成 / embedding 请求 → handle_generate_request → _add_request_to_queue
+        #            非 PD      → self.waiting_queue.append(req)        ← 等组批
+        #            PD 的 P 侧 → disagg_prefill_bootstrap_queue.add()  ← 等 D 侧握手
+        #            PD 的 D 侧 → disagg_decode_prealloc_queue.add()    ← 等分配 slot
+        #          （入队前会先 _prefetch_kvcache：触发 L3→L2 预取）
+        #        · AbortReq                     → abort_request：从 waiting/running/
+        #                                         chunked 里摘掉并标 finished
+        #        · FlushCache / HiCache 挂载 / session / 权重更新等 → 各自 handler
+        #
+        #   本函数【自己】只改一个数据结构：self._deferred_input_requests
+        #     （先 extend 追加本轮收到的，再 del[:N] 取走这一轮要处理的部分）。
+        #   其余结构（waiting_queue、bootstrap/prealloc 队列、_engine_paused…）
+        #   都是 process_input_requests 的副作用，不是本函数直接写的。
+        #
+        #   返回后请求在哪儿（5 个去处）：
+        #     · waiting_queue / disagg_prefill_bootstrap_queue /
+        #       disagg_decode_prealloc_queue —— 排队等下一轮组批
+        #     · 已被 abort / 超出排队上限被 release / 控制类请求处理完 —— 不在
+        #       任何调度队列里（请求对象自己带 finished 标志）
+        #     · 仍在 _deferred_input_requests —— 只有 stop_at_pause 截断时才会有
+        #
+        #   与 loop 的关系：event_loop_* 每轮第一句就调它；它只做 CPU 队列操作，
+        #   不与 GPU 同步 —— 这正是 overlap（流水）能成立的前提。
+        # ==================================================================
+        # 代表 rank 判定的"等待超时 abort"，默认空。
         local_reqs = []
         # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
+        # ↑ 为什么条件这么多：
+        #   · _deferred_input_requests 非空 → 上一轮在 pause 处截断了，说明这一轮
+        #     还要先把旧的尾巴放完；此时再产生新的 abort 会打乱"pause 之前"的顺序；
+        #   · pp/attn_tp/attn_cp 三个 rank 都为 0 → 只由代表 rank 轮询一次，
+        #     结果再搭广播发给所有人。若每个 rank 都自己轮询，waiting_queue 本来就
+        #     一致（广播来的），算出来的 abort 也一致 → 广播后变成 8 份重复项。
+        #   ★ 这和 _poll_timeout_aborts 的 docstring 是同一件事的两面：它要求
+        #     "every rank must drop the same requests in the same iteration"，
+        #     实现方式就是"一个 rank 算 + 广播"，而不是"各算各的"。
         if (
             not self._deferred_input_requests
             and get_parallel().pp_rank == 0
@@ -2182,40 +2404,100 @@ class Scheduler(
             and get_parallel().attn_cp_rank == 0
         ):
             local_reqs = self._poll_timeout_aborts()
+        # 只用于指标：把"这一轮真的收到东西"与"空轮询"区分开（见下面 record）。
         recv_start_ns = time.monotonic_ns()
+        # ★ 本函数最核心的一行。recv_requests 内部完成两件事：
+        #   ① 代表 rank 从 zmq 非阻塞地拉（tokenizer socket + rpc socket，
+        #      单轮有条数上限）；其他 rank 直接拿到 None；
+        #      【载荷是什么】不是用户输入的原始字符串，而是 TokenizedGenerateReqInput：
+        #        · input_ids  —— 已在 TokenizerManager 进程 tokenize 好的 int 数组
+        #                        （array("q")，主载荷，后面直接变成 Req.origin_input_ids）
+        #        · input_text —— 原始 prompt 文本（可选，用于日志/回显/多模态对齐）
+        #        · mm_inputs  —— 多模态处理结果；大块像素数据走共享内存，这里只是引用
+        #        · sampling_params / return_logprob 等 —— 采样与输出控制
+        #      另外还会有 AbortReq / PauseGenerationReqInput / 权重更新等控制消息。
+        #   ② 在 attn_tp + attn_cp 组（开 DP attention 时先拆 work/control
+        #      两路）广播，使【所有 rank 返回同一个列表】；local_reqs 搭的
+        #      是 work 通道 —— 因为 control 通道从全局 rank0 扇出，会把第一个
+        #      之外的 DP group 的 abort 覆盖掉。
+        #   用 extend 而不是赋值：上一轮 stop_at_pause 留下的尾巴要排在前面，
+        #   保证"pause 之前的请求"先被处理完。
         self._deferred_input_requests.extend(
             self.request_receiver.recv_requests(local_reqs=local_reqs)
         )
 
+        # 默认：这一轮把攒下的请求全部处理。
         num_requests_to_process = len(self._deferred_input_requests)
         if stop_at_pause:
+            # 遇到 pause 就【截断在它之前】：pause 本身也不处理，
+            #   pause 及其之后的所有请求都留在 deferred 里，等调用方到达
+            #   一个安全的调度边界再来取（PD prefill 变体用它做"延迟暂停"）。
+            #   ★ 因为上一步广播保证了各 rank 列表一致，所以每个 rank 都会在
+            #     同一位置截断 —— 这是"所有 rank 停在同一调度边界"的实现方式。
             for index, req in enumerate(self._deferred_input_requests):
                 if isinstance(req, PauseGenerationReqInput):
                     num_requests_to_process = index
                     break
+        # 取出并移除（保留剩余部分给下一轮）。
         recv_reqs = self._deferred_input_requests[:num_requests_to_process]
         del self._deferred_input_requests[:num_requests_to_process]
 
         if recv_reqs:
             # Count successful receive/broadcast time as active; empty polls stay idle.
+            # 只有真收到请求才记 active；空轮询不记，否则"空闲"会被算成"忙"。
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
         if before_process is not None:
             # e.g. the PP loop relays control requests that start a collective
+            # 钩子：PP loop 在这里先把"会触发集合通信的控制请求"转发给下游 stage，
+            #   保证各 stage 的集合通信顺序一致（不能等到分派完再发）。
             before_process(recv_reqs)
+        # 真正分派（见下一个函数）：生成请求进 waiting_queue、abort 走取消路径、
+        #   session / 权重更新之类的控制请求各自处理。
         self.process_input_requests(recv_reqs)
+        # 返回值给 PP 中继用：非最后 stage 的循环要把收到的请求继续往后传。
         return recv_reqs
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
     def process_input_requests(self, recv_reqs: List):
+        # ==================================================================
+        # 【process_input_requests】把"这一轮取到的请求"落进调度系统
+        #
+        #   谁调它：ingest_requests()（每轮循环一次），参数就是这一轮从队列里
+        #           取出来的那批（已被广播成所有 rank 一致）。
+        #
+        #   三件事，按执行顺序：
+        #     ① 会话回收：session_controller.maybe_reap()
+        #     ② 逐条分派：多模态物化 → health check 短路 → 类型分派 → 回包
+        #     ③ 收尾：flush 完成检查、语料加载检查、PD 角色切换
+        #
+        #   ★ 两类请求，处理方式完全不同：
+        #     · 生成 / embedding 请求：handler 只把它们塞进队列就返回 None，
+        #       **不回包** —— 真正的结果要等模型算完、经 result_queue →
+        #       process_batch_result → detokenizer 才回到用户。
+        #     · 控制类请求（flush / abort / session / 权重更新 / profiler…）：
+        #       handler 返回一个 output，这里负责把它送回发起方。
+        #     所以下面那个 `if output is not None` 分支，只对控制类请求生效。
+        #
+        #   结束后请求在哪：见 ingest_requests 总览的"5 个去处"——非 PD 进
+        #   waiting_queue，PD 的 P/D 分别进 bootstrap / prealloc 队列，
+        #   abort 之类的就地结束。
+        # ==================================================================
+        # ① 会话回收：session 有 TTL，过期的在这里统一清掉（纯 CPU，无锁竞争）。
         now = time.monotonic()
         self.session_controller.maybe_reap(now)
 
+        # ② 逐条分派
         for recv_req in recv_reqs:
             vmm_errors = None
             if get_mm().mm_feature_transport == "cuda_vmm":
+                # 多模态特征若走 CUDA VMM（跨进程显存映射），这里先"物化"：
+                #   把 IPC 句柄映射成本进程可访问的指针，失败时返回错误数组。
+                #   非 cuda_vmm 传输方式不需要这一步（mm_inputs 里已是可直接用的张量）。
                 vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
 
             # Skip health check when server is busy — ongoing requests already carry health info.
+            # ↑ 忙的时候不真的为 health check 跑一次生成：直接把 ipc 塞回
+            #   return_health_check_ipcs，由调用方按"健康"回包。省一次 prefill。
             if is_health_check_generate_req(recv_req) and not self.is_fully_idle(
                 for_health_check=True
             ):
@@ -2225,29 +2507,67 @@ class Scheduler(
                 continue
 
             if vmm_errors is not None and any(vmm_errors):
+                # 多模态物化失败：把出错的那些样本单独挑出来回错（
+                #   _dispatch_tokenized_mm_requests 里按样本粒度处理），
+                #   整条请求就不再往下走。
                 self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
                 continue
 
             output = self._request_dispatcher(recv_req)
+            # TypeBasedDispatcher 是"按类型查函数表"的小工具（sglang/utils.py:602），
+            #   __call__ 分四步，越往后越慢：
+            #     ① type(obj) 精确查 dict（O(1)，99% 走这里）
+            #     ② 查 MRO 缓存（同类型第二次之后命中）
+            #     ③ 按注册顺序遍历 isinstance（兼容子类）
+            #     ④ 都没有 → fallback；scheduler 没注册 fallback，所以直接抛
+            #        ValueError("Invalid object: ...")
+            #   表本身在 init_request_dispatcher 里建，形如
+            #     (TokenizedGenerateReqInput, self.handle_generate_request)
+            #     (AbortReq, self.abort_request)
+            #     (FlushCacheReqInput, self.flush_wrapper.handle)
+            #     (OpenSessionReqInput, self.open_session) …
+            #   ★ 返回值的语义就是"要不要回包"：
+            #     · 生成/embedding 请求：handler 把 Req 塞进队列，返回 None；
+            #     · 控制类请求：handler 返回一个 *Output 对象（见下面）。
             if output is not None:
+                # ★ 这里回的【不是生成结果】，而是控制类请求的应答对象，例如：
+                #     FlushCacheReqOutput(success, message)       flush_cache 的确认
+                #     OpenSessionReqOutput(session_id, success)   open_session 的会话号
+                #     RpcReqOutput(success, message)              RPC 通道的统一回执
+                #     以及 HiCache 挂载、LoRA 加载、权重更新、pause/continue 等的回执
+                #   生成请求的 token 结果完全不经过这里 —— 它要走
+                #     run_batch → result_queue → process_batch_result → detokenizer。
+                # 三条回包通道，按部署形态选：
                 if self.rust_server is not None:
                     # Embedded Rust server: every control-request response goes
                     # back through the egress ring (the zmq tokenizer socket is
                     # not consumed); the Rust api_server shapes it per-endpoint.
+                    # ↑ 内嵌 Rust server：回包不走 zmq，而是写进 egress ring，
+                    #   由 Rust 侧的 api_server 按 endpoint 组装响应。
                     self.rust_server.push_control_output(recv_req, output)
                 elif isinstance(output, RpcReqOutput):
+                    # RPC 通道来的控制请求，原路从 rpc socket 回去。
                     if self.ipc_channels.recv_from_rpc is not None:
                         sock_send(self.ipc_channels.recv_from_rpc, output)
                 else:
+                    # 常规路径：回到 tokenizer 侧（再由它回 HTTP）。
                     self.ipc_channels.send_to_tokenizer.send_output(output, recv_req)
 
+        # ③ 收尾
         self.flush_wrapper.check_pending()
+        # flush_cache 是"异步完成"的：要等所有在飞请求结束、显存真正空出来，
+        #   这里检查它是否完成，完成才回包（否则客户端会以为没刷干净）。
         if self.external_corpus_manager is not None:
             self.external_corpus_manager.check_pending_load()
+            # 外部语料（RAG 语料）的异步加载进度检查，没启用时这段跳过。
 
         # A runtime PD role switch rebuilt the disaggregation structures for a new
         # role. The response has already been sent above; now break out of the
         # current (old-role) event loop so the supervisor can re-dispatch.
+        # ↑ 运行时把本进程从 P 切成 D（或反过来）：disaggregation 相关结构已经
+        #   按新角色重建完毕，回包也已发出。现在用一个异常跳出【旧角色】的事件
+        #   循环，交给 supervisor 重新 dispatch 到新角色的 loop
+        #   （这就是 _dispatch_event_loop_once 存在的原因之一）。
         if get_disagg().enable_pd_role_switch and self._event_loop_should_restart:
             self._event_loop_should_restart = False
             raise role_switch.PdRoleSwitchRestart()
@@ -2911,25 +3231,101 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
+        # ==================================================================
+        # 【返回值约定】本函数【永远返回 None】—— 全文只有裸 `return`，没有
+        #   任何 `return <值>`。所以 process_input_requests 里
+        #   `if output is not None` 这个分支对它永远不成立（不回包）。
+        #
+        #   为什么不需要回包：生成请求是流式的 —— 请求一旦入队，客户端就在等
+        #   token 流，不需要一个 "已收到" 的 ack。真正的输出走
+        #     run_batch → result_queue → process_batch_result → detokenizer。
+        #
+        #   那"出错"怎么告诉客户端？走【旁路】，不靠返回值，共三种：
+        #     ① prepare_abort(req, ...) + output_streamer.stream_output([req])
+        #        —— 直接推一条错误输出（beam 校验失败、PD 缺 bootstrap_room 等）
+        #     ② ipc_channels.send_to_tokenizer.send_output(abort_req, req)
+        #        —— 直接构造 AbortReq 推给 tokenizer（dLLM 校验失败）
+        #     ③ req.set_finish_with_abort(...) + _add_request_to_queue(req)
+        #        —— 请求【带着错误】照常入队，让后续调度流程按"已完成+错误"处理
+        #        （mm_input 出错、dflash/uno 校验失败、routed_experts 越界等）
+        #
+        #   所以函数的三类出口是：
+        #     a) 入队成功（正常）→ 函数自然结束（None）
+        #     b) 入队成功但请求已标 abort（错误在批里报）→ 裸 return
+        #     c) 未入队、错误已直接推给客户端 → 裸 return
+        # ==================================================================
+        # ══════════════════════════════════════════════════════════════════
+        # 【路由】三条路，由"两种 session id"的组合决定
+        #
+        #   ★ 先分清两个都叫 session 的概念 —— 它们不是一回事，这是本函数
+        #     最容易读错的地方：
+        #
+        #   ① SessionController 会话（通用/旧）
+        #        入口字段：recv_req.session_params.id（SessionParams）
+        #        维护者  ：self.session_controller（每个 rank 一份）
+        #        结构    ：每个 session 持有一棵"请求节点树" req_nodes（key = rid）
+        #        能力    ：多轮复用 KV、fork（offset 指定插入点）、replace
+        #                  （替换某个分支）、drop_previous_output（丢掉上轮输出）
+        #        Req 来源 ：session.create_req(...)      ← 下面分支 ②
+        #
+        #   ② Radix-native 会话（新）
+        #        入口字段：recv_req.session_id（顶层字段）+ --enable-session-radix-cache
+        #        维护者  ：radix 树自己（session_ref_tracker 记 session→generation）
+        #        能力    ：同一 session 的请求在树上互相可见、不同 session 相互隔离；
+        #                  没有 Req 节点树，也不支持 fork/replace
+        #        Req 来源 ：和普通请求一样 new 一个 Req ← 下面分支 ①，
+        #                  只是多打一个 req.session_generation 标记
+        #
+        #   所以 `radix_native_session` 这一行在问：
+        #     "这个请求虽然带了 session_id，但它走的是 radix 原生那套吗？"
+        #     是 → 并入分支 ①（普通构造 + 打 generation）
+        #     否 → 才有可能进分支 ②（由 SessionController 派生）
+        #   为什么要连 `enable_session_radix_cache` 一起判断：开关关掉时，
+        #     即使客户端带了 session_id 也不能走 session 引用（否则会去查一个
+        #     从未初始化过的 generation 表）。
+        #
+        #   三个分支与出口：
+        #     ① session_id is None 或 radix_native_session
+        #          → new Req(...) → 入队（正常路径，绝大多数请求走这里）
+        #     ② session_params.id 存在且该 session 未在关闭中
+        #          → session.create_req(...) → 入队（带历史 token / KV 位置）
+        #     ③ session 不存在、或已被要求关闭（close_on_finish）
+        #          → new Req + set_finish_with_abort → 入队（错误随批报）
+        #
+        #   为什么分支 ③ 也要入队：错误统一走 process_batch_result 的结算通路，
+        #     不在 handler 里另造回包路径（见函数开头"返回值约定"）。
+        # ══════════════════════════════════════════════════════════════════
         # Route: normal request / session request / session-not-found
         session_id = (
             recv_req.session_params.id if recv_req.session_params is not None else None
         )
+        # 只取 SessionController 那套的 id；radix 原生会话的 id 在顶层 session_id。
+        # PD 模式下客户端可能不带 bootstrap_port，这里用服务端全局配置补上；
+        #   真正缺了 bootstrap_room 会在下面的 PD 校验里报错。
         if recv_req.bootstrap_port is None:
             recv_req.bootstrap_port = get_disagg().disaggregation_bootstrap_port
         # Radix-native sessions use only the top-level session_id.
+        # ↑ radix 原生会话只认顶层 session_id（不看 session_params），
+        #   它靠 radix 树的 generation 做隔离，不需要 SessionController。
         radix_native_session = (
             recv_req.session_id is not None and self.enable_session_radix_cache
         )
 
         if session_id is None or radix_native_session:
             # Normal non-session request, or a radix-native session request
+            # 纯 embedding 输入没有 token ids，但后续调度全按"token 数"记账
+            #   （预算、seq_lens、KV 分配），所以造等长的假 ids（值都是 1）占位；
+            #   真正的输入走 input_embeds 那条路。
             if recv_req.input_embeds is not None:
                 # Generate fake input_ids based on the length of input_embeds
                 seq_length = len(recv_req.input_embeds)
                 recv_req.input_ids = array("q", [1]) * seq_length
 
             is_beam = BeamCoordinator.request_beam_width(recv_req) > 1
+            # 传输对象 → 调度对象：把 TokenizedGenerateReqInput 的字段搬进 Req。
+            #   之后前缀匹配 / 组批 / 采样只认 Req。几个关键字段：
+            #     sampling_params（采样）、bootstrap_*（PD 配对）、time_stats（耗时）、
+            #     input_embeds / mm 相关（多模态）、priority / routing_key（调度）。
             req = Req(
                 recv_req.rid,
                 recv_req.input_text,
@@ -2978,12 +3374,26 @@ class Scheduler(
                 token_indices_to_pool=recv_req.token_indices_to_pool,
             )
             req.tokenizer = self.tokenizer
+            # req 自己不带 tokenizer，后续 detokenize 要用 → 这里挂上引用。
 
             if radix_native_session:
+                # 分支 ① 里唯一的 session 相关动作：给请求打上"代"号。
+                #   · 首次见到该 session_id → open_radix_session，分配一个新 generation
+                #     （等于在树上开一个命名空间）；
+                #   · 之后同 session 的请求拿到同一个 generation → 能命中彼此的 KV；
+                #   · session 关闭（release）时 generation 递增/失效 → 旧节点不再可见。
+                # 注意：这里【不】复制任何历史 token —— 历史全在 radix 树里，
+                #   靠 generation + 前缀匹配自然复用，这也是它比 SessionController
+                #   轻量的原因。
                 req.session_generation = self.tree_cache.ensure_session_generation(
                     recv_req.session_id
                 )
 
+            # ── 入池前的两道校验（只针对普通请求）──────────────────────────
+            #   ① beam search：beam_coordinator 校验宽度与成员一致性；
+            #   ② PD 模式：必须带 bootstrap_room（FAKE 后端除外），否则 P/D 对不上。
+            #   ★ 两处都用 prepare_abort + output_streamer 直接推客户端 —— 因为
+            #     请求还没入队，不能靠后续结算流程报错。
             if is_beam:
                 error_msg = self.beam_coordinator.validate_and_init(req, recv_req)
                 if error_msg:
@@ -3011,6 +3421,14 @@ class Scheduler(
                     self.output_streamer.stream_output([req], req.return_logprob)
                     return
 
+        # ② SessionController 会话存在、且没被要求关闭（close_on_finish=False）：
+        #   从 session 派生请求。session.create_req(...) 做三件事：
+        #     · 找到要接续的请求节点（req_nodes[rid]，或默认最新节点）
+        #     · 把历史 token / 位置拼到这个新请求前面（支持 offset 插入、replace 替换）
+        #     · streaming session 只允许简单 append（replace/offset 一律拒）
+        #   派生出来的 req 带着 prefix 信息，组批时能直接命中前面的 KV。
+        #   ★ 它和 radix 原生的区别：这里在【scheduler 内存里】维护请求树，
+        #     而 radix 原生把一切交给树本身。
         elif (
             session_id in self.session_controller
             and not self.session_controller.get(session_id).close_on_finish
@@ -3037,6 +3455,8 @@ class Scheduler(
                 return
 
         else:
+            # ③ session 不存在、或已被要求关闭：构造一个"生来就是 abort"的请求，
+            #   照常入队。错误走正常结算通路推给客户端，不必另造回包路径。
             # Session not found, or session is closing
             if session_id in self.session_controller:
                 error_msg = (
@@ -3058,10 +3478,15 @@ class Scheduler(
             self._add_request_to_queue(req)
             return
 
+        # ── 入池前的通用准备 ──────────────────────────────────────────
+        #   pp_prefetch_ticketed：PP 场景下与上游 stage 的预取票据绑定；
+        #   _maybe_namespace_elastic_radix_cache：弹性 radix 命名空间（多租户）。
         if recv_req.pp_prefetch_ticketed is True:
             self.tree_cache.bind_prefetch_ticket(req.rid)
         self._maybe_namespace_elastic_radix_cache(req)
 
+        # 上游多模态物化失败（process_input_requests 传进来的 mm_input_error）：
+        #   标成 abort 后照常入队 —— 让错误随批结算，客户端能收到明确原因。
         if mm_input_error is not None:
             req.set_finish_with_abort(
                 mm_input_error,
@@ -3072,6 +3497,9 @@ class Scheduler(
             self._add_request_to_queue(req)
             return
 
+        # ── 三类框架专属校验（都没开时整段跳过）───────────────────────
+        #   dLLM（扩散式语言模型）、DSpark/dflash、UNO 各有输入约束；
+        #   失败统一 set_finish_with_abort + 入队（错误随批走）。
         if error_msg := self.validate_dllm_request(req):
             abort_req = _make_abort_req(
                 req,
@@ -3101,6 +3529,12 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
+        # ── return_sampling_mask 的四条限制（它要求能拿到 top-k 支撑集）──
+        #   ① PD 模式必须两端都开 SGLANG_ENABLE_DISAGG_SAMPLING_MASK；
+        #   ② top_k 要么 1（greedy），要么在 (1, sampling_mask_max_tokens] 内；
+        #   ③ 投机解码需要额外兼容（validate_spec_sampling_mask_request）；
+        #   ④ ascend 采样后端直接从 logits 采、不建支撑集 → 不支持。
+        #   任一不满足都 _reject_sampling_mask_request（直接推错，不入队）。
         if req.return_sampling_mask:
             if (
                 self.disaggregation_mode != DisaggregationMode.NULL
@@ -3141,6 +3575,10 @@ class Scheduler(
             self._reject_sampling_mask_request(req, error_msg)
             return
 
+        # ── 多模态输入：把占位符展开成真正的图像/音频 token ─────────────
+        #   取预处理结果 → 调整 offset → 单个 image token 展开成 N 个占位
+        #   （pad_input_ids_func，模型相关）→ extend_image_inputs → mrope 位置。
+        #   展开后会变长，所以下面要再查一次 max_req_input_len。
         # Handle multimodal inputs
         if recv_req.mm_inputs is not None:
             try:
@@ -3181,6 +3619,9 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
+        # ── 长度与 logprob 规范化（所有请求都走）───────────────────────
+        #   init_req_max_new_tokens 必须在长度校验之前：max_new_tokens 按
+        #   "总预算 - 输入长度" 算，后面组批要用它做决策。
         # initialize before returning
         self.init_req_max_new_tokens(req)
 
@@ -3266,6 +3707,11 @@ class Scheduler(
             recv_req.pp_prefetch_ticketed = bool(self._prefetch_kvcache(req))
             self.tree_cache.bind_prefetch_ticket(req.rid, recv_req.pp_prefetch_ticketed)
 
+        # ── 最后一步：语法处理 → 入队 ──────────────────────────────────
+        #   带语法约束的请求先进 grammar 队列（要异步编译 FSM），编译好后
+        #   再入 waiting_queue；其余请求直接 _add_request_to_queue
+        #   （→ waiting / bootstrap / prealloc 三选一，见 ingest 总览）。
+        #   ★ 这里没有 return：正常路径到此结束，隐式返回 None。
         added_to_grammar_queue = self.grammar_manager.process_req_with_grammar(req)
         if not added_to_grammar_queue:
             self._add_request_to_queue(req)
@@ -3802,34 +4248,73 @@ class Scheduler(
     def get_next_batch_to_run(
         self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
     ) -> NextBatchPlan:
+        # ==================================================================
+        # 【get_next_batch_to_run】每轮循环的"决策中枢"：这一轮到底跑什么？
+        #
+        #   输入：running_batch（正在 decode 的集合）、last_batch（上一轮下发的批）
+        #   输出：NextBatchPlan(batch_to_run, running_batch)
+        #         batch_to_run = None → 本轮空转（on_idle）
+        #
+        #   六个阶段（顺序不能换）：
+        #     ① 收账 + 清账：chunked abort、HiCache 完成计数（MIN 对齐）
+        #     ② 把上一轮的 prefill 批并进 running_batch（filter → merge，就地改）
+        #     ③ prefill-only 批的清理（只为负载统计准确）
+        #     ④ 决定要不要做 prefill：dllm / 延迟策略 / 正常组批
+        #     ⑤ 选这一轮跑谁：prefill 优先，否则整理后的 decode 批
+        #     ⑥ 收尾：DP 对齐、decode→extend 转换、打点、ngram embedding
+        #
+        #   一句话：本函数不做"算"，只做"选"——真正把 token 变成 kernel 的是
+        #   后面的 run_batch。
+        # ==================================================================
+        # ① 收账 + 清账
+        #   process_pending_chunked_abort：上一轮排队等 abort 的 chunked 请求，
+        #     现在把它们正式作废（否则它们会一直挂在 chunked_req 上）；
+        #   _process_hicache_events：HiCache 写穿/回载的完成情况（MIN 归约），
+        #     详见 event_loop_overlap 里"组批"那段的 ①。
         self.process_pending_chunked_abort()
         self._process_hicache_events()
 
         if self.enable_fpm:
             self._fpm_batch_t0 = time.monotonic()
+            # FPM（fast prefill mode）的计时起点，最后会写回 batch.fpm_start_time。
         if self.dllm_config is not None:
             self.dllm_manager.filter_finished_reqs()
+            # dLLM（扩散式语言模型）分支：先剔掉已完成的请求。
 
         # Merge the prefill batch into the running batch
         chunked_req_to_exclude = set()
+        # 这是"本轮要从 last_batch 里剔除"的请求集合，下面三处往里加：
+        #   · 正在分块 prefill 的 chunked_req（它还没做完，不能进 decode 集合）
+        #   · dLLM 的 staging 请求
+        #   · last_batch 自己记着的 chunked_req
 
         if self.dllm_config is not None and self.dllm_manager.any_staging_reqs():
             chunked_req_to_exclude.update(self.dllm_manager.staging_queue)
             for req in self.dllm_manager.staging_queue:
                 self.finish_dllm_forward(req)
 
+        # ② 把上一轮的 prefill 批并进 running_batch
         if self.chunked_req is not None:
             # Move the chunked request out of the batch so that we can merge
             # only finished requests to running_batch.
+            # ↑ 正在分块 prefill 的那个请求必须排除：它这一轮只算了前一段，
+            #   离"能 decode"还差得远；若混进 running_batch，下一轮会被当成
+            #   decode 请求发出去（形状/语义全错）。
             chunked_req_to_exclude.add(self.chunked_req)
 
             # A parked chunk (add_chunked_req hybrid-SWA early-return) leaves
             # extend_end at prefix_len: it computed no new KV, so nothing to stash.
+            # ↑ 把这一轮已经算出来的 KV 存进 radix 树（stash），下一轮接着从
+            #   extend_end 往下算时可以前缀命中、不必重算。
+            #   例外：extend_end == prefix_len 说明这一轮一个 token 都没推进
+            #   （被 hybrid-SWA 提前 return 的"停放"状态），没有新 KV 可存。
             if self.chunked_req.extend_end > self.chunked_req.prefix_len:
                 self.stash_chunked_request(self.chunked_req)
 
         # HiSparse has its own prefill-to-decode transition; skip last_batch merge.
         if self.enable_hisparse:
+            # HiSparse 模式自己管理"prefill 完成 → decode"的转换，
+            #   所以跳过下面那段 last_batch 合并逻辑，改从 coordinator 取就绪请求。
             ready_reqs = self.hisparse_coordinator.collect_ready_reqs()
             if len(ready_reqs) > 0:
                 new_batch = self._build_hisparse_decode_batch(ready_reqs)
@@ -3839,8 +4324,12 @@ class Scheduler(
                     running_batch.merge_batch(new_batch)
                 running_batch.hisparse_coordinator = self.hisparse_coordinator
             # Reset batch_is_full so the scheduler can schedule more prefills.
+            # ↑ batch_is_full 是"这批满了，别再塞请求"的闸门；刚把就绪请求搬走，
+            #   腾出了位置，所以要复位。
             running_batch.batch_is_full = False
 
+        # 普通路径（非 HiSparse）：last_batch 若是一个 prefill 批，说明它已经
+        #   在上一轮算完 KV，现在该把里面"真正完成 prefill"的请求并进 decode 集合。
         if (
             not self.enable_hisparse
             and last_batch
@@ -3849,44 +4338,68 @@ class Scheduler(
             if last_batch.chunked_req is not None:
                 # In the context pipeline parallelism, after the last chunk, the current microbatch still track outdated chunked_req.
                 # We need to discard it.
+                # ↑ 上下文流水并行下，最后一段 chunk 跑完后批里还留着过期的
+                #   chunked_req 引用，要一并剔除。
                 chunked_req_to_exclude.add(last_batch.chunked_req)
 
             if self.dllm_config is not None and last_batch.reqs:
                 chunked_req_to_exclude.update(last_batch.reqs)
+                # dLLM：整批都是"半成品"，不能进 decode 集合。
 
             # Filter batch
+            # ↑ 就地剔掉上面收集的请求（chunked / dLLM staging），剩下的才是
+            #   "真 prefill 完成、可以开始逐 token decode"的请求。
             last_bs = last_batch.batch_size()
             last_batch.filter_batch(chunked_req_to_exclude=list(chunked_req_to_exclude))
             if last_batch.batch_size() < last_bs:
                 running_batch.batch_is_full = False
+                # 批变小了 → 之前"满了"的判断作废，允许本轮再塞新请求。
 
             # Merge the new batch into the running batch.
             if not last_batch.is_empty():
                 if running_batch.is_empty():
                     running_batch = last_batch
+                    # 直接接管对方对象（省一次拷贝），不是 merge。
                 else:
                     # Merge running_batch with prefill batch
+                    # ★ 就地合并：running_batch 的 reqs / seq_lens / out_cache_loc
+                    #   等都在这个调用里被改写/拼接（merge_batch 改的是 self）。
+                    #   所以 last_batch 之后不能再用（它已被并走）。
                     running_batch.merge_batch(last_batch)
 
+        # ③ prefill-only 批的清理
         # For prefill-only batch, filter out finished requests since they
         # won't go through the decode step. This keeps running_batch accurate
         # for load reporting (num_running_reqs via /v1/loads).
         # Runs outside the last_batch block so stale requests are cleaned
         # even when no new batches arrive (e.g. traffic stops).
+        # ↑ prefill-only 批（embedding 请求、PD 的 prefill 侧）做完就不进 decode，
+        #   但它的请求会一直挂在 running_batch 里；这里剔掉，否则负载统计
+        #   （/v1/loads 的 num_running_reqs）会虚高。
+        #   放在 last_batch 块之外：即使这一轮没有任何新批（流量停了），也要清。
         if running_batch.is_prefill_only:
             running_batch.filter_batch()
             if running_batch.is_empty():
                 running_batch.batch_is_full = False
 
+        # ④ 决定这一轮要不要做 prefill（三选一）
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
+            # dLLM：走它自己的组批逻辑。
         elif self._should_defer_prefill():
             new_batch = None
+            # 节流：`--prefill-decode-interval` 让"做完一次 prefill 之后，接下来
+            #   N 轮只做 decode"。目的是防止长 prompt 的 prefill 一直占着算力，
+            #   把已经在 decode 的请求饿死（decode 的 ITL 会爆）。
+            #   计数在 _arm_prefill_decode_interval 里复位。
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
+            # 正常组批：按 waiting_queue 顺序、预算约束塞请求（见下一个函数）。
+            #   它同样返回 NextBatchPlan（批 + 更新后的 running_batch）。
             new_batch = prefill_plan.batch_to_run
             running_batch = prefill_plan.running_batch
 
+        # ④' DP attention + 投机解码：prefill 与 decode 不能混批
         need_mlp_sync = self.require_mlp_sync
         if (
             need_mlp_sync
@@ -3898,46 +4411,74 @@ class Scheduler(
             # Before merging the new batch into running batch:
             # 1. All new batches are none -> need_mlp_sync remains true (sync is needed for decode batch).
             # 2. All new batches are some (prefill / idle) -> we do not need prepare mlp sync one more time.
+            # ↑ 为什么要拆开：prefill 批和 decode 批的 token 形状/集合通信都不同，
+            #   同一个 DP step 里混着发会让各 rank 的 MoE 输入对不齐。
+            #   maybe_prepare_mlp_sync_batch 会把"本轮没活的 DP 组"补成 idle 批，
+            #   从而保证所有 DP 组步调一致（否则有的组在 prefill、有的在 decode）。
             new_batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(new_batch)
             need_mlp_sync = new_batch is None
 
+        # ⑤ 选这一轮跑谁：prefill 优先
         if new_batch is not None:
             # Run prefill first if possible
             ret = new_batch
+            # 有新 prefill 批 → 这一轮就发它。running_batch 留到下一轮再整理
+            #   （反正它是就地维护的，不跑也不会丢）。
         else:
             # Run decode (skip for prefill-only batches)
             if not running_batch.is_empty() and not running_batch.is_prefill_only:
                 running_batch = self.update_running_batch(running_batch)
+                # update_running_batch 做 decode 前的"体检"：
+                #   · filter_batch：剔掉刚生成完的请求
+                #   · check_decode_mem：显存不够就 retract（抢占一部分请求踢回
+                #     waiting_queue），把 KV 释放出来
+                # 所以它的返回值可能比进来时小，甚至为空。
                 ret = running_batch if not running_batch.is_empty() else None
             else:
                 ret = None
+                # 没有 prefill、也没有可跑的 decode → 本轮空转（loop 里会 on_idle）。
 
+        # ⑥ 收尾：DP 对齐 → decode/extend 转换 → 节流计数 → ngram → 打点
         # Handle DP attention and log stats
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
             ret, need_sync=need_mlp_sync
         )
+        # 把本轮最终要发的批再对齐一次：某些 DP 组可能本轮什么都没有，
+        #   这里给它们补 idle 批；否则 MoE 的 all-to-all 会有人缺席。
         # Decode->extend conversion keeps a heterogeneous dp step replayable.
         converted = self.dp_attn_adapter.maybe_convert_decode_to_extend(ret)
+        # 为什么要把 decode 批转成 extend：DP 各组负载不同步，有的组这一轮只有
+        #   1 个 token 的 decode；转成 extend 后所有组都能走同一条（可图重放的）
+        #   路径，避免"有的组 replay 图、有的组跑 eager"导致集合通信对不上。
         if converted is running_batch and converted.forward_mode.is_extend():
             # The converted batch re-enters via the last_batch extend-merge
             # next iteration; empty running_batch or it merges with itself.
+            # ↑ 这个批已经被"借走"当这一轮的下发批了，就必须把 running_batch
+            #   置空；否则下一轮 last_batch 合并时会自己并自己（请求翻倍）。
             running_batch = ScheduleBatch(
                 reqs=[], batch_is_full=running_batch.batch_is_full
             )
         ret = converted
         self._arm_prefill_decode_interval(ret)
+        # 如果本轮发的是 extend 批，就把"接下来 N 轮只做 decode"的计数器复位
+        #   （见 ④ 里的 _should_defer_prefill）。
 
         # Handle ngram embedding
         ret = self.ngram_embedding_manager.prepare_for_forward(
             ret, chunked_req=self.chunked_req
         )
+        # ngram（N-gram 投机 / embedding 复用）需要在批发出前补齐自己的字段；
+        #   没有启用时是空操作。
 
         if ret:
             set_schedule_time_batch(ret)
+            # 记录调度时间戳（指标：queue time / 调度耗时）。
             if self.enable_fpm:
                 ret.fpm_start_time = self._fpm_batch_t0
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+        # 返回两个都可能是"新对象"的结果：ret 是本轮下发的批（None=空转），
+        #   running_batch 是就地更新后的 decode 集合。
 
     def get_num_allocatable_reqs(
         self,
@@ -4918,18 +5459,37 @@ class Scheduler(
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
-        # Flush async trace ops here: in overlap mode this CPU work runs while
-        # the next batch's GPU forward is in flight, giving free overlap.
+        """一次 forward 返回后的【主机侧收尾】：分派结果处理 + 提交 host 备份。
+
+        ★ 它在 KV 生命周期里的位置（见文档第八章 8·1·1 / 8·2）：
+            forward  （设备侧）  各层把 KV 写进 L1
+                ↓  返回
+            本函数   （主机侧）  process_batch_result_prefill → checkpoint → insert（入树）
+                ↓
+            flush_pending_backups()   ← ★ 本函数最后一步：把 insert 攒下的
+                                        BackupKV 真正提交成 L1→L2 的搬运
+        也就是说：**"写 L1" 在 forward 里，"入树"和"备份提交"都在本函数内完成**。
+
+        调用者：Scheduler.run_batch 走完 forward 后按模式调用（:4934 等）。
+        overlap 模式下本函数与下一批 forward 并行执行，所以这里的主机工作基本免费。
+        """
+        # ① 刷异步 trace：overlap 时这段 CPU 工作正与下一批 GPU forward 重叠。
         flush_trace_batch(batch.reqs)
+
+        # ② 发布负载快照（prefill 强制发一次），供 router 侧做调度决策。
+        #    复用同一个 snapshot，避免再走一遍队列。
         snapshot = self.publish_load_snapshot(force=batch.forward_mode.is_extend())
-        # Router-facing gauge on the dedicated PUB socket, reusing the
-        # snapshot above rather than walking the queues again.
         self.load_publisher.publish_load_stat(
             self.load_inquirer.get_loads,
             force=batch.forward_mode.is_extend(),
             snapshot=snapshot,
         )
 
+        # ③ 按 forward 模式分派（★ KV 入树只发生在 prefill / decode 两条里）：
+        #      decode   → process_batch_result_decode
+        #      extend   → dllm / PD-prefill / 普通 prefill 三选一
+        #      prebuilt → 纯占位（本批没跑 forward）
+        #      idle     → 空转批（CP 下仍需参与集合通信，不能跳过）
         if batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
         elif batch.forward_mode.is_extend():
@@ -4938,15 +5498,20 @@ class Scheduler(
             elif self.disaggregation_mode == DisaggregationMode.PREFILL:
                 self.process_batch_result_disagg_prefill(batch, result)
             else:
+                # ★ 常规 prefill：里面做 release/checkpoint_kv_cache → insert
                 self.batch_result_processor.process_batch_result_prefill(batch, result)
         elif batch.forward_mode.is_prebuilt():
             self.batch_result_processor.process_batch_result_prebuilt(batch)
         elif batch.forward_mode.is_idle():
             self.batch_result_processor.process_batch_result_idle(batch, result)
 
-        # Submit this batch's queued host backups before the next scheduler step.
+        # ④ ★★ L1→L2 的真正提交点（文档 8·2 的 flush 步骤）。
+        #    insert 只把 BackupKV 塞进 write_queue（flush=False），
+        #    这里才把攒下的多个节点合并成一次 L2TransferEngine.submit_device_to_host。
+        #    所以"写完 KV 却不备份"的窗口，最多只到这一行。
         self.tree_cache.flush_pending_backups()
 
+        # ⑤ 记账：step 计数 / 吞吐统计 / FPM 指标（与 KV 无关）
         self._record_step_counters(batch, result)
 
         self.metrics_reporter.log_batch_result_stats(batch, result)

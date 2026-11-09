@@ -295,6 +295,34 @@ def build_page_table_positions(
     page_size: int,
     swa_window: int,
 ) -> PageTablePositionsResult:
+    """由"请求+位置 → slot"表推出每个 query 行要读的【页号列表】。
+
+    ★ 先纠正一个常见误解：**page_table 的一行不是"这个 token 在哪一页"**，
+      而是"这个 token 要读的所有页"（也就是整段前缀的页号列表）。
+
+        req_to_token[req, j]        = 请求 req 的第 j 个 token 在池里的 slot
+        req_to_token[req, ::ps]     = 每页取一个代表（页内 slot 连续，取一个够）
+        ... // page_size            = slot → 页号
+
+      于是 page_table[i] = 该行所属请求的【序列页号表】：
+        · 列数 = max_seq_len // page_size（最坏情况下序列能占多少页）
+        · 内容与 i 无关，只与 req_pool_indices_repeated[i] 有关
+          → 同一请求的所有 token 行完全相同（重复存储，最多 bs 种不同行）。
+            做成 N 行是为了让 kernel 用 `row = program_id` 直接按行取。
+        · 真正用到前几列，由同一行的 seq_lens_casual[i] 决定
+          （读 ceil(L / page_size) 列），位置则由 positions_casual[i] = L-1 给出。
+
+      "一个 token 只在一个 slot / 一页里"是对的，但那是【写】和【自身位置】的事；
+      这里要的是【读】：一个 query 要读它之前的全部 token，自然是一串页。
+
+    ★ 谁真的在读它（V4.1 prefill）：
+        · indexer 打分：拿到的是"第几个压缩块"这种逻辑下标，必须靠 page_table
+          换算成物理页/slot（见 dsv4/indexer.py: topk_transform_paged）
+        · init_forward_metadata_indexer：把它 expand 成 64-slot 粒度的索引页表
+      主稀疏注意力 kernel 不直接读它 —— 它读的是 indexer 产出的
+      c1/c2_sparse_page_indices（已经是物理 slot 了）。
+    """
+
     seq_lens_casual = seq_lens_casual.to(torch.int32)
     positions_casual = seq_lens_casual - 1
     page_table = req_to_token[
@@ -444,24 +472,142 @@ def late_layer_tail_layout(
 ) -> tuple[torch.Tensor, list[int], torch.Tensor]:
     """Tail rows of each prefill extend: its last min(tail_len, extend_len) tokens.
     Returns (token indices into the extend, per-request tail lengths, per-row
-    absolute window floor)."""
+    absolute window floor).
+
+    ==================================================================
+    在流程里的位置：decoder SWA bounded replay 的"第一步"
+    ==================================================================
+    调用者是 DeepseekV4AttnBackend._build_late_layer_tail_metadata（每个
+    prefill forward 一次）。它只做纯数学：把"每请求 extend 多长、历史多长"
+    两个 CPU 列表，换成"晚层要算的那批行"的描述。产出的三样东西：
+
+      token_indices : 每行（= 每个尾 token，见下）在【原 extend】里的行号
+      tail_lens_cpu : 每请求的尾长 = min(tail_len, extend_len)
+      floor         : 每行的 SWA 窗口下界（绝对位置）
+
+    ★ 两种粒度（同 LateLayerTail 的约定）：
+        每请求（长度 = bs）    tail_lens_cpu
+        每行  （长度 = Σ尾长） token_indices / floor
+        "行 = 一个 token"，按请求分组、组内保持原序。
+
+    ★ 三个返回值的形状/类型（记 total = Σ tail_lens_cpu）
+        token_indices : torch.Tensor  int64   shape (total,)  每行一个 extend 行号
+        tail_lens_cpu : list[int]             len   (bs)     每请求一个尾长
+        floor         : torch.Tensor  int32   shape (total,)  每行一个绝对位置
+
+    ★ 算例 A：单请求（快路径，bs=1）
+        prefix=5000, extend_lens=[200], seq_lens=[5200], tail_len=128
+          t = min(128,200) = 128
+          token_indices : shape (128,)  int64  = [72, 73, ..., 199]
+          tail_lens_cpu : [128]                       （len=1）
+          floor         : shape (128,)  int32  = [5072] * 128
+
+    ★ 算例 B：多请求（通用分支，bs=2）
+        prefix=[5000, 0], extend_lens=[200, 50], seq_lens=[5200, 50]
+          tail_lens_cpu = [128, 50]   →  total = 178
+          token_indices : shape (178,) int64
+              [72..199,            ← 请求0 的 128 行
+               200..249]           ← 请求1 的 50 行
+          tail_lens_cpu : [128, 50]                   （len=2）
+          floor         : shape (178,) int32
+              [5072]*128 + [0]*50
+
+    ★ 算例 C：短 extend（单请求，不补零）
+        extend_lens=[50], seq_lens=[5050], tail_len=128
+          t = min(128,50) = 50      ← 尾长就是整个 extend
+          token_indices : shape (50,) int64 = [0..49]
+          tail_lens_cpu : [50]
+          floor         : shape (50,) int32 = [5000]*50
+
+    ★ 两个易混点
+      ① token_indices 是【批内 extend 行号】，不是请求内序号：
+         算例 B 里请求1 的 extend 排在请求0 的 200 行之后，所以从 200 开始。
+      ② floor 是【绝对位置】：等于"该请求尾段第一行的绝对位置"
+           floor = seq_len - tail_len
+         （算例 B：请求0 = 5200-128 = 5072；请求1 = 50-50 = 0。）
+         所以 floor 与 token_indices 之间差一个 prefix_len，不是同一个坐标系。
+
+    ★ 两个分支与代价
+        单请求：arange + full，零 H2D
+        多请求：把三组长度打成一个 (3, bs) 张量做【一次】H2D，
+                之后全部在设备上算 —— 启动次数不随 bs 增长
+                （注释原话："launch count does not grow with bs"）
+    ==================================================================
+    """
+    # 每请求尾长：不足一个窗口就取整个 extend（短 extend 不补零）。
+    # 这一步纯 CPU，因为输入本来就是 CPU 列表。
     tail_lens_cpu = [min(tail_len, n) for n in extend_lens_cpu]
     if len(extend_lens_cpu) == 1:
+        # ---- 单请求快路径：尾段就是 extend 的最后 t 行，可以零拷贝构造 ----
+        # 先把三个长度取出来（都是 Python int，不产生任何设备操作）：
+        #   n = 本 chunk 的 extend 行数（这个请求要新算多少 token）
+        #   t = 尾长 = min(tail_len, n)（不足一个窗口就全取）
+        #   s = seq_len = prefix_len + n（含历史的绝对总长）
+        #
+        # 只有一个请求时，"批内行号"就等于"它自己的行号"：0 .. n-1
+        # 对应的绝对位置是 [s-n, s-1]（extend 紧接在 prefix 之后）。
+        #   ★ 尾段 = 最后 t 行  →  行号 [n-t, n-1]
+        #                      →  位置 [s-t, s-1]
+        #   所以尾段第一行的【绝对位置】= s - t，这就是窗口下界 floor。
         n, t, s = extend_lens_cpu[0], tail_lens_cpu[0], seq_lens_cpu[0]
+
+        # floor = 长度 t、每个元素都是 (s - t) 的 int32 张量。
+        #   为什么是"每行一个"而不是一个标量？
+        #     下游的 swa_replay_start 是按行消费的张量（每行给自己的窗口下界）；
+        #     而同一请求内所有行的下界相同，所以就是同一个常数复制 t 份。
+        #   int32 是为了对齐 kernel 的入参 ABI。
+        #   语义：该行能回看的最早绝对位置，保证窗口不越过尾段起点
+        #        （尾段之前的 SWA 行这一次根本没写过，读了就是脏数据）。
         floor = torch.full((t,), s - t, dtype=torch.int32, device=device)
+
+        # arange(n-t, n) = [n-t, n-t+1, ..., n-1]：跳过前 n-t 行，只取最后 t 行。
+        #   · n=200, t=128 → 72..199（跳过前 72 行）
+        #   · n=50,  t=50  → 0..49   （短 extend：整段都是尾段，不跳过任何行）
+        # 交付顺序与多请求分支一致：(token_indices, tail_lens_cpu, floor)
         return torch.arange(n - t, n, device=device), tail_lens_cpu, floor
+    # ---- 多请求：一次 H2D 拿三组长度，其余全在设备上推导 ----
+    #
+    # ★ H2D 就发生在【下一行】：
+    #     torch.tensor([...], device=device)
+    #   入参是 3 个 Python list（在主机内存），目标 device 是加速器，
+    #   所以这一次构造 = 一次 主机→设备 拷贝。
+    #   数据量 = 3 × bs × 8 字节（int64），与"尾行总数"无关。
+    #
+    # ★ "其余在设备上推导"指它之后的每一步都是设备端算子：
+    #     lens 切片 / arange / repeat_interleave / cumsum / [req] 索引 /
+    #     逐元素加减 / .to(int32)
+    #   全过程中没有任何 .item() / .tolist() / 依赖张量取值的 Python if，
+    #   因此不会触发 设备→主机 的同步（那才是真正会让流水线停顿的操作）。
+    #
+    # ★ 为什么不在主机上把三个结果都算好再一次性拷上来？
+    #   那样要构造长度 Σ尾长 的 Python list 再整体拷贝（bs=64、Σ=8192 时
+    #   约 64KB，外加 8192 次 Python 循环）；现在只拷 3×bs 个标量（约 1.5KB），
+    #   由设备自己展开。H2D 的量从 O(Σ尾长) 降到 O(bs)，且 kernel 启动次数
+    #   与 bs 无关（原注释："launch count does not grow with bs"）。
+    #
+    # 对照单请求快路径：那里的 n/t/s 都是 Python 标量，torch.full 的填充值和
+    # arange 的起止都作为【kernel 参数】传入，不需要任何张量参与拷贝 → 0 次 H2D。
     # One H2D copy for the three length vectors; launch count does not grow with bs.
     lens = torch.tensor([extend_lens_cpu, tail_lens_cpu, seq_lens_cpu], device=device)
     extend_lens, tail_lens, seq_lens = lens[0], lens[1], lens[2]
     total = sum(tail_lens_cpu)
+    # req：每个行属于哪个请求（长度 total）。展开后天然按请求分组、组内保序。
     req = torch.repeat_interleave(
         torch.arange(len(tail_lens_cpu), device=device), tail_lens, output_size=total
     )
+    # offs：该行在【本请求组内】的偏移（0..tail_len-1）。
+    #   arange(total) - 本请求组的起始行号
+    #   起始行号 = cumsum(tail_lens) - tail_lens
     offs = (
         torch.arange(total, device=device)
         - (torch.cumsum(tail_lens, 0) - tail_lens)[req]
     )
+    # token_indices：本请求尾段第一行的批内行号 + 组内偏移。
+    #   请求 i 的 extend 占批内行 [cumsum[i-1], cumsum[i])，
+    #   其尾段第一行 = cumsum[i] - tail_len[i]。
     token_indices = (torch.cumsum(extend_lens, 0) - tail_lens)[req] + offs
+    # floor：本请求的绝对窗口下界 = seq_len - tail_len（同请求内所有行相同，
+    #   所以用 [req] 广播成每行）。转 int32 是因为下游 kernel 吃 int32。
     floor = (seq_lens - tail_lens)[req].to(torch.int32)
     return token_indices, tail_lens_cpu, floor
 

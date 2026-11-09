@@ -1070,6 +1070,79 @@ class DeepSeekV4UnifiedKVPool:
 
 
 class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
+    """V4 / V4.1 的设备 KV 池。读这个类之前先建立"家族"概念。
+
+    ======================================================================
+    一次注意力要读的 KV 不是"一层一块"，而是按来源分成若干家族：
+    ======================================================================
+
+      · SWA            ：本层私有、宽度 = sliding_window(128) 的滑窗 KV。
+                         每个 token 一行；只有最近 128 个 token 的行活着。
+      · 压缩 KV（C4/C128 或 C1/C2）：
+                         由 kv_source 层（V4.1 是 L20 那批）把连续 token
+                         压成一条，供该层及之后的"晚层"共享读取。
+                         V4 Pro = {C4, C128}；V4.1 Flash = {C1, C2}。
+      · indexer        ：给 top-k 检索打分的 K（V4.1 是 FP4）。
+                         它**按 rank 复制**（每 rank 都要跑本地 top-k），
+                         不参与 LayerSplit 的层分片。
+      · 压缩状态（state）：C2 的"配对环"等按请求/位置存放的状态，
+                         不属于线性 KV，不能按 token 寻址。
+
+    三个"必须分清"的点：
+      ① 只有压缩 KV 是按"源层"归属的。晚层的注意力读的是 source 层的
+         压缩 KV，不是自己的 —— 所以 LayerSplit 下 owner 可能不是本层层号。
+      ② indexer 是复制的。所以"按层分片"对 indexer 无效，它在每个 rank
+         都有完整副本（这也解释了为什么 PD 传输会重复发 indexer）。
+      ③ 压缩状态是按请求的，不能 CPU 备份 → retraction 只能重算
+         （见 mem_cache/common.py: dsv41_dspark_needs_rebootstrap）。
+
+    Pool 与上层的关系：
+      · forward 通过 get_*_buffer / set_*_buffer 访问本类；
+      · HiCache 通过 get_kv_transfer_layout / *_layer_mappings 读取布局；
+      · PD 通过 kv_args（指针 + item_len）搬数据。
+    三者都不直接碰 buffer 内部，所以改布局时只需保证这三套接口一致。
+
+    ======================================================================
+    三套地址空间（读 translate_loc_from_full_to_swa / out_cache_loc 前必看）
+    ======================================================================
+
+      ┌ full（token 级）  0 .. full_size-1
+      │   这是"每个 token 一个编号"的统一坐标：req_to_token 里存的值、
+      │   out_cache_loc / raw_out_loc 的值都在这套空间里。
+      │   ★ 名字来自 full **attention**（覆盖全部历史），不是"完整副本"，
+      │     也不是"全部层"。V4.1 没有 full-attention 层（所有层都是窗口
+      │     注意力），所以这里【没有对应的数据 buffer】——它只是配额与编号：
+      │     分配器 full_attn_allocator 拿它做记账（kvcache 侧
+      │     getattr(pool,"full_kv_pool",None) 为 None）。
+      │
+      ├─ 压缩池 C1/C2      0 .. full_size//ratio-1
+      │   定位方式：compressed_slot = full_slot // ratio
+      │   （DSV4AttnMetadata 的注释原话："one latent per ratio tokens, at slot
+      │     raw_out_loc // ratio of the c1 / c2 pool"）
+      │
+      │   indexer 池：尺寸是 (full_size + page_size) // ratio，不是 full_size//ratio
+      │     为什么多出一个 page_size：
+      │       · FULL 页 0 被保留（slot 0 是 padded token 的 dummy 写入目标，
+      │         永不分配）；分配器 clear() 里 free_pages = arange(1, num_pages+1)，
+      │         所以真实 slot ∈ [page_size, full_size + page_size)，
+      │         上界已经越过 full_size 一个页
+      │       · 折算成压缩槽位就是 (full_size + page_size) // ratio 个
+      │       · 而 indexer 自己的页只有 DSV41_INDEX_PAGE_SIZE 个槽（64，或 128），
+      │         比"一个 FULL 页折算出的 page_size//ratio 个压缩槽"更小
+      │         （ps=256,ratio=2 → 128 个压缩槽 = 2 个 64 槽 index 页），
+      │         所以当年"补一个 index padding page"的做法不够，改成了按上界算
+      │       例：ps=256, ratio=2 → 压缩槽位 = full/2 + 128，比 full/2 多 128 个
+      │
+      └─ SWA 池            0 .. swa_size-1
+          定位方式：swa_slot = full_to_swa_index_mapping[full_slot]
+          这张表由分配器维护（分配时写、释放时清 0，末尾 -1 哨兵），
+          所以写 SWA KV 前必须"翻译"一次。
+
+      为什么需要翻译：同一个 token 在两个池里各占一个 slot，两套编号没有
+      线性关系（SWA 池容量小得多），只能查表。translate_loc_from_full_to_swa
+      就是这一次 gather。
+    """
+
     # object.__new__ stubs (disagg wire test) skip __init__; False is the env
     # default, so the fp8 PD/HiCache refuses don't AttributeError on them.
     _unified_kv_fp8 = False
@@ -1411,6 +1484,29 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         return resolve_compress_state_ring_size(compress_ratio)
 
     def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor):
+        """把"full 池的 slot 号"翻译成"SWA 池的 slot 号"（一次查表 gather）。
+
+        ★ 为什么要翻译：V4/V4.1 有【两套并行的地址空间】
+
+            full 池：每个 token 一个 slot，承载
+                     · C1/C2（V4.1）或 C4/C128（V4 Pro）的压缩 KV
+                     · indexer 的 K
+            SWA 池 ：每个 token 一个 slot，但只保留"最近滑动窗口内"的行，
+                     容量比 full 池小得多（V4.1 还有 per-request ring 形态）
+
+          同一个 token 在两个池里各有一个 slot，编号【不是】同一套，
+          所以写 KV 时必须先翻译。
+
+        ★ 对应表由分配器维护，不在池里算：
+            full_to_swa_index_mapping 长度 = full 池 slot 数 + page_size + 1
+            · 分配时写入  mapping[full_slot] = swa_slot   （allocator/swa.py）
+            · 释放时清 0
+            · 末尾多一格 -1 哨兵：保证 last_loc == -1（没有前缀）翻译后仍是 -1
+
+        ★ 所以本函数等价于 `swa_slot = mapping[full_slot]`：
+            输入 (tokens,) int64 → 输出 (tokens,)，形状不变，逐元素查表。
+            调用方随后 .to(torch.int32) 是为了喂 kernel（int32 索引 ABI）。
+        """
         assert self.full_to_swa_index_mapping is not None
         return self.full_to_swa_index_mapping[kv_indices]
 
@@ -1990,6 +2086,15 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             )
 
     def wait_layer_transfer(self, layer_id: int) -> None:
+        """等本层的 HiCache 回载（H2D）落地。
+
+        ★ 这是 HiCache 与 LayerSplit 唯一的数据面交汇点：
+          · 回载会把 host 上的 KV 写回【owner 的持久 buffer】；
+          · 而 LS 的第 2 轮广播正是从那份 buffer 里拷页；
+          · 不等 → 拷到的是"回载前"的旧内容（结果错但不报错）。
+        实现是层粒度的计数器（layer_transfer_counter），wait_until 只在
+        需要时才插事件等待，不阻塞主机。
+        """
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
 
@@ -2362,10 +2467,42 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         positions: torch.Tensor,
         q: Optional[torch.Tensor] = None,
     ) -> None:
-        """q ([B, H, head_dim]): rope its query heads in the same launch."""
+        """把 kv 做 RMSNorm + RoPE 后写进本层 SWA 池的指定行。
+
+        ★ "写 KV cache"这个动作由【三个参数】共同确定，缺一不可：
+            kv        = 要写【什么】  [T_local 或 T_global, 576] 的原始值（未 norm/未 rope）
+            kvcache   = 写到【哪块 buffer】——本层在 SWA 池里的那一整块
+                        = swa_kv_pool.kv_buffer[_swa_local_layer_id(layer_id)]
+                        形状 [num_slots, 576]；它只是【基址】，不是"整块都写"
+            swa_loc   = 写到【哪几行】    [T] 的 slot 号
+                        最终效果：kvcache[swa_loc[i]] = rope(norm(kv[i]))
+
+        所以"传了 kvcache"不等于"整块 cache 被覆盖"——只有 swa_loc 指到的那些行
+        会被写；其余行保持原样（可能是别的请求的 KV，或空闲）。
+
+        ★ 下面三支写的是【同一块内存】，只是显式程度不同（按池格式分流）：
+            ① HCU + bf16 attn KV → set_key_buffer_fused(local_layer_id, swa_loc, kv)
+               buffer 与行号都隐式/半隐式：内部按 layer_id 取 kv_buffer[i]
+            ② uniform_fp8        → get_key_buffer(local_layer_id) 显式取出 buffer
+            ③ 其余（FlashMLA 分页）→ get_swa_raw_buffer(layer_id) 显式取出 buffer
+        三者最终都是 `buffer[slot] = 值`，差别只在量化格式与是否分两次 launch。
+
+        ★ 命名坑（同一个东西三个名字）：
+            get_swa_raw_buffer(layer_id)  ==  self.swa_kv_pool.kv_buffer[local_id]
+            函数名里的 swa_key_buffer     ==  参数名里的 kvcache
+            而 self.swa_kv_pool 是 DeepSeekV4SingleKVPool（一个 KVCache），
+            它内部再按 layers_mapping 分 swa_kv_pool / full_kv_pool —— 名字套娃。
+
+        ★ 这块 buffer 就是"SWA 家族"：压缩 KV 在 self.kv_pools[ratio]，
+          index-K 在 indexer 自己的 buffer，三者互不相干（见类 docstring）。
+
+        q ([B, H, head_dim]): rope its query heads in the same launch.
+        """
         if _is_hcu and self.is_bf16_attention_kv_cache:
             # Uniform-FP8 (trtllm-gen): in-place norm + RoPE (kv is not read again),
             # then an e4m3 cast + scatter with per-tensor scale 1.0.
+            # ↑ 两步：先在原地把 kv 改成 norm+rope 后的值（此后再也没人读原始 kv，
+            #   所以 in-place 安全），再 cast+scatter 到池里。
             from sglang.kernels.ops.attention.deepseek_v4_rope import (
                 fused_norm_rope_inplace_triton,
             )
@@ -2377,6 +2514,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 freqs_cis,
                 positions=positions,
             )
+            # 目标 buffer 由 local_layer_id 隐式确定；swa_loc 决定写哪几行
             if self.request_window is not None:
                 self.set_swa_key_buffer_radix_fused(layer_id, swa_loc, kv)
             else:
@@ -2386,6 +2524,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             return
         if self.uniform_fp8:
             assert q is None, "uniform FP8 store does not fuse query RoPE"
+            # 一次 launch 完成 norm + rope + fp8 量化 + scatter；
+            # 目标 buffer 作为【第 7 个参数】显式传入
             fused_k_norm_rope_uniform_fp8(
                 kv,
                 kv_weight,
@@ -2396,14 +2536,16 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 self.swa_kv_pool.get_key_buffer(self._swa_local_layer_id(layer_id)),
             )
             return
+        # 通用分页（FlashMLA 布局）：out_loc 是行号，kvcache 是基址，
+        # page_size / layout 决定"行号 → 页内偏移"的换算
         fused_k_norm_rope_flashmla(
             kv=kv,
             kv_weight=kv_weight,
             eps=eps,
             freqs_cis=freqs_cis,
             positions=positions,
-            out_loc=swa_loc,
-            kvcache=self.get_swa_raw_buffer(layer_id),
+            out_loc=swa_loc,                              # 目标行号 [T]
+            kvcache=self.get_swa_raw_buffer(layer_id),     # 目标基址 [slots, 576]
             page_size=self.swa_page_size,
             layout=self.kv_layout,
             q=q,

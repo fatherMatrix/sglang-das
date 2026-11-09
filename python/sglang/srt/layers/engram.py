@@ -254,7 +254,29 @@ def compute_engram_hash_ids(
 ) -> torch.Tensor:
     """tokens [T, n]: column 0 is the token itself, column s its s-th predecessor;
     blocked [T, n] marks look-back that ran off the sequence start. Returns
-    [T, n_engram_layers, (n - 1) * n_heads] row ids into each layer's table."""
+    [T, n_engram_layers, (n - 1) * n_heads] row ids into each layer's table.
+
+    ★ 列数怎么来的（V4.1：n = max_ngram_size = 4，n_heads = 8）
+        (n - 1) = 3 种【n-gram 阶数】= {2-gram, 3-gram, 4-gram}
+        n_heads = 8  每种阶数用 8 个不同素数取模 → 8 个"头"
+        ⇒ 每 token 24 个行号 = 3 × 8
+        ★ "3 阶"是"3 种阶数"的意思（不是"3-gram"）：
+          n 从 2 数到 max_ngram_size，所以是 n-1 种。
+
+    列的顺序（cat 出来的顺序）：
+        [2-gram 的 8 个头][3-gram 的 8 个头][4-gram 的 8 个头]
+    每一列都是"以当前 token 结尾的某个后缀 n-gram，在某个头下的行号"：
+        h(t, n, k) = ( x'_t·μ0 ⊕ x'_{t-1}·μ1 ⊕ … ⊕ x'_{t-n+1}·μ_{n-1} )
+                     mod p_{n,k}  +  o_{n,k}
+    其中 p_{n,k} 是互不相同的素数，o_{n,k} 是该子表在"拼接大表"里的起始偏移
+    （24 张 ~16M 行的子表首尾相接，合计 ~384M 行 × 256 维）。
+
+    为什么要多阶 + 多头：
+      · 多阶：2-gram 记"相邻搭配"，3/4-gram 记"更长短语"（后缀越长，模式在
+        最后一个 token 处才完整）；
+      · 多头：不同素数 ⇒ 不同碰撞模式。两个不同 n-gram 可能在某一头撞到同一行，
+        但同时撞上 8 个头的概率极低 —— 相当于用 8 个哈希做集成。
+    """
     compressed = torch.where(blocked, pad_id, token_map[tokens])
     products = compressed.unsqueeze(1) * multipliers
     # After step i the running xor is the (i + 1)-gram hash, bucketed by that
@@ -993,16 +1015,45 @@ class EngramEmbedding(nn.Module):
         *,
         cp_all_tokens: bool = False,
     ) -> torch.Tensor:
+        """四个出口，**按顺序命中第一个**。看清楚"表在哪、要不要跨 rank 合并"：
+
+          ① if self._shared                 ← 本部署（HCU）走这一支
+               host 表 + layout="shared"：每个 rank 都映射同一整块 host 内存，
+               一次 engram_gather 就够 —— 无需 all_gather 索引、无需 all_reduce。
+          ② if cp_all_tokens and tp_size>1  ← 非 shared + CP
+               每 rank 只有 1/tp 的行，所以先在 CP 组 all_gather【索引】，
+               让所有 rank 用同一批索引查表，再取本 rank 的切片。
+          ③ if tp_size>1 and attn_dp>1       ← 非 shared + attention-DP
+               先把各 DP rank 的索引拼成全局（见 _dp_sharded_lookup）。
+          ④ return self._lookup(indices)     ← 非 shared 的常规路径
+               每 rank 只查自己那段行（未拥有填 0）→ all_reduce 合并。
+               恰好一份非零，所以"求和"等价于"选中"。
+
+        HCU 为何落在 ①：environ.py 里
+            SGLANG_HCU_ENABLE_DSV41_ENGRAM_HOST_TABLE = EnvBool(True)   ← 默认开
+            SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT = EnvStr("shared")← 默认整表
+        非 HCU 恰好相反：
+            SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE = EnvBool(False)      ← 默认关（表在显存）
+        """
         if self._shared:
             if indices.shape[0] == 0:
                 return self._empty(indices)
             out = self._empty(indices)
             engram_gather(
+                # ① 两个【裸地址】(int)：weight 表首地址、scale 表首地址。
+                #    之所以传 int 而不是张量：表可能在 device，也可能在 host
+                #    （HCU 默认 host + HSA 映射），kernel 里统一 to(pointer_type)
+                #    直接解引用，不需要区分。
                 *self._table_ptrs(),
+                # ② 要查的行号，摊平成 [N]（N = T × n_cols）
                 indices.reshape(-1),
+                # ③ 输出 [N, dim] bf16，与 ids 一一对应
                 out.view(-1, self.dim),
+                # ④ 每行宽度（编译期常量 DIM）
                 self.dim,
+                # ⑤ 每 64 个元素共用 1 字节 e8m0 scale
                 FP8_BLOCK_SIZE,
+                # ⑥ 本 rank 拥有的行区间 [0, rows)；越界的 id 直接出零行
                 row_hi=self.weight.shape[0],
             )
             return out
@@ -1129,6 +1180,10 @@ def engram_gate(
     hc_mult, dim = x.shape[-2:]
     key, value = kv.split([hc_mult * dim, dim], dim=-1)
     key = key.float().unflatten(-1, (hc_mult, dim))
+    # γq · γk：q_weight / k_weight 是两个 RMSNorm 的 γ（逐维缩放），
+    # 归一化后的点积里可以把两者合并成一次乘法，省一份中间量。
+    # 代码里它们初始化为 ones（requires_grad=False）；若 checkpoint 带对应
+    # key 会被通用加载器覆盖，否则等价于 γ=1（不做逐维缩放）。
     weight = q_weight.float() * k_weight.float()
     h = x.float()
     # Normalized per (token, hc copy) over dim, not jointly over the copies.
@@ -1159,6 +1214,21 @@ class Engram(nn.Module):
             layout.num_embeddings[self.layer_hash_index], layout.head_dim, layer_id
         )
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
+        # ★ wkv = 把"查表得到的记忆"投影成【hc_mult 个 key + 1 个共享 value】。
+        #   这不是 attention 的 K/V 投影，只是门控要用的中间量。
+        #
+        #   实际数字（V4.1）：n_hash_cols = (4-1)*8 = 24，head_dim = 256
+        #      输入 = 24 * 256            = 6144   ← 一个 token 查 24 行、每行 256 维
+        #      输出 = 5120 * (4 + 1)      = 25600  ← 4 条残差流各一个 key + 1 个共享 value
+        #   即论文 §2.4 的"多分支集成"：一张 [25600, 6144] 的矩阵，
+        #   5 个投影拼在一起，一次 GEMM 同时算完（FP8 稠密）。
+        #
+        #   为什么用 ReplicatedLinear 而不是列/行并行：
+        #     输入 emb 在每个 TP rank 上【完全相同】（shared 布局查表人人一样；
+        #     per_rank 布局经 all_reduce 之后也人人一样），所以每个 rank 都能
+        #     独立算出完整的 kv，不需要 all_gather / all_reduce。
+        #     ReplicatedLinear 就是"权重不切分、forward 里只有一次 GEMM"，
+        #     代价是权重在每 rank 各存一份（25600*6144 ≈ 157M，FP8 约 157 MB）。
         self.wkv = ReplicatedLinear(
             n_hash_cols * layout.head_dim,
             dim * (hc_mult + 1),
@@ -1180,12 +1250,46 @@ class Engram(nn.Module):
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] for this layer."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
+        #
+        # ★ 这一行就是"从 Engram 进 EngramEmbedding"的地方：
+        #     self.embed 是 nn.Module 子模块（见 __init__ 里的 EngramEmbedding(...)），
+        #     写成 self.embed(...) 等价于 self.embed.__call__(...)
+        #       → nn.Module.__call__  →  hooks  →  EngramEmbedding.forward
+        #   所以两者不是"二选一"：先 Engram.forward，再由它内部调
+        #   EngramEmbedding.forward（查表），最后调 engram_gate（门控）。
         emb = self.embed(hash_ids, forward_batch, cp_all_tokens=cp_all_tokens)
+        # ① 查表结果 emb: [T, n_hash_cols, head_dim]
+        #      n_hash_cols = (max_ngram_size - 1) * n_heads
+        #                    （每个 n-gram 阶数 × 每阶的 head 数，见 EngramLayout）
+        #      head_dim    = layout.head_dim —— 注意这是【表行宽】，
+        #                    与下面的 hidden_size 不是同一个 dim，别混。
         if x.shape[0] == 0:
             # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
             # empty M.
+            # ↑ 空批（DP-attention 的空 rank / 全 pad 批）直接返回：
+            #   · MXFP8 量化 kernel 不接受 M=0；
+            #   · 但【查表已经在上面做了】—— DP 下它是集合通信，空 rank 也必须参与，
+            #     否则其他 rank 卡在 all_gather / all_reduce 上。
             return x
         kv, _ = self.wkv(emb.flatten(-2))
+        # ② kv 是【Engram 自己模块内的线性层】算出来的，和 attention 的 KV 无关：
+        #      self.wkv = ReplicatedLinear(
+        #          n_hash_cols * layout.head_dim,      ← 输入维（= 摊平后的记忆特征）
+        #          dim * (hc_mult + 1),                ← 输出维：hc_mult 个 key + 1 个 value
+        #          bias=False, ...)                    ← dim 是 config.hidden_size
+        #      emb.flatten(-2): [T, n_hash_cols, head_dim] → [T, n_hash_cols*head_dim]
+        #      kv            : [T, (hc_mult + 1) * dim]
+        #    用 ReplicatedLinear 是因为输入 emb 每个 rank 都持有完整副本
+        #    （shared 布局查表后人人一样），权重无需切分、也就无需通信。
+        #    ★ kv 用完即弃，不写进任何 KV 池、不跨层保存 —— 它不是缓存，
+        #      只是这一步门控的中间量。
         return engram_gate(
             x, kv, self.q_weight, self.k_weight, self.eps, self.clamp_value
         )
+        # ③ 门控加回：x + gate ⊙ value
+        #      q_weight / k_weight: [hc_mult, dim]，从 checkpoint 加载的常量
+        #        （requires_grad=False；推理期不会被更新），
+        #        乘起来当逐维权重 w；真正决定 gate 的是 x 与 key 的相似度。
+        #      eps / clamp_value：两个 RMS 归一化与 sqrt(|dot|) 的数值保护。
+        #    内部按平台二选一：fused_engram_gate（Triton）或 torch 回退，
+        #    数学完全一致（见 engram_gate 与本文件末尾两个实现）。

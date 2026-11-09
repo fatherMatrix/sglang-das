@@ -155,8 +155,47 @@ def fused_low_ratio_compress_supported() -> bool:
 
 
 class DeepseekV41Compressor(nn.Module):
-    """Pool consecutive tokens into one pre-RoPE KV latent; bf16 weights, fp32
-    projection and softmax pooling, rounded back to bf16 in `finish`."""
+    """C1/C2 压缩器：把 token 序列压成"粗粒度 KV"（pre-RoPE latent）。
+
+    ==================================================================
+    它在整条链路里的位置
+    ==================================================================
+        hidden h_t (5120)
+          ├─ wqkv_a ──────► 主 KV（SWA 用，576 维）        ← 另一路（并列）
+          └─ 【本模块】───► 压缩 latent（512 维）          ← 这一路
+                ├─ C1(ratio 1)：每 token 一个
+                └─ C2(ratio 2)：每 2 个 token 池化成 1 个
+
+    注意它【不是】"把主 KV 再压一遍"：两路都从同一个 hidden 出发，是并列投影，
+    互不派生。这也是 CP 下压缩器要 all-gather hidden 的原因（它需要全序列输入）。
+
+    ==================================================================
+    数学定义
+    ==================================================================
+        u_t = W_kv   h_t        [n, 512]   逐 token，无 position 依赖
+        s_t = W_gate h_t        [n, 512]   仅 ratio=2，逐通道打分（不是标量）
+
+        C1：latent_t = RMSNorm(u_t)
+        C2：对每组 g=(2i, 2i+1)，在【2 个 token 维】上逐通道做 softmax：
+              α_t[d] = softmax_t( s_{2i}[d], s_{2i+1}[d] )
+              latent_g = RMSNorm( Σ_t α_t ⊙ u_t )
+        （见 pool_pairs；等价于"逐通道加权平均"）
+
+    latent 落盘前还要由调用方（backend 的 _low_ratio_write_group）按 group_pos
+    施加 RoPE 与 fp4 伪量化——本模块只负责到 norm 为止。
+
+    ==================================================================
+    dtype 链（"能不能省通信"的关键）
+    ==================================================================
+        hidden        bf16
+        W_kv/W_gate    bf16
+        投影输出      【fp32】（linear_bf16_fp32：bf16 输入、fp32 累加与输出）
+        池化          在 fp32 上做 softmax / 加权
+        finish()      转 bf16 → RMSNorm
+
+    ⇒ C2 的 (kv, score) 每 token = 512×4B×2 = 4 KB（fp32），C1 的 latent = 1 KB。
+      这个差别直接决定"gather 投影结果"的收益：C2 只省 2.5×，C1 省 10×。
+    """
 
     def __init__(
         self,
@@ -177,6 +216,9 @@ class DeepseekV41Compressor(nn.Module):
             if fused_compress is None
             else bool(fused_compress)
         )
+        # ratio=2 且平台支持融合 kernel 时，把 wkv 与 wgate 合成一个 [2D, K] 权重：
+        #   一次 GEMM 出 [n, 2D]（前 D = kv，后 D = score），省一次 launch。
+        # ratio=1 必须保留独立的 wkv（没有 gate 半，权重文件里也没有 wkv_gate）。
         self.use_fused_gate = compress_ratio > 1 and self.use_fused_compress
         if self.use_fused_gate:
             self.wkv_gate = nn.Linear(
@@ -192,6 +234,19 @@ class DeepseekV41Compressor(nn.Module):
                 )
 
     def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """hidden [n, 5120] → (kv, score)；score 仅 ratio=2 时非 None。
+
+        三个分支只差"融合程度"，语义完全相同：
+          ① ratio=1            ：一次 nn.Linear → bf16 [n, 512]
+          ② ratio=2 且 fused    ：project_fused → [n, 1024] fp32，前后半切开
+          ③ ratio=2 未 fused    ：两次 linear_bf16_fp32 → 各自 [n, 512] fp32
+
+        ★ 关键性质：全部是【逐 token 线性】——无 position、无跨 token 依赖。
+          所以 gather(project(x_local)) == project(gather(x_local))，
+          这是"CP 下 gather 投影结果而非 hidden"能成立的数学基础。
+        ★ 分支 ③ 刻意不用一次 fused GEMM：c2_decode_pool 要求 kv/score 各是
+          连续的 [n, D]，而 fused 输出的列切片不连续。
+        """
         if self.compress_ratio == 1:
             return self.wkv(x), None
         if self.use_fused_gate:
@@ -205,15 +260,32 @@ class DeepseekV41Compressor(nn.Module):
         return kv, score
 
     def project_fused(self, x: torch.Tensor) -> torch.Tensor:
-        """`[n, 2D]` fp32, `| kv | score |`."""
+        """`[n, 2D]` fp32, 布局 `| kv | score |`。
+
+        为什么返回一个张量而不是两个：C2 的配对/池化需要 (kv, score) 成对出现，
+        拼在一起才能"一次 collective 搬两半"（见 CP 源层的 projected-gather）。
+        """
         return linear_bf16_fp32(x, self.wkv_gate.weight)
 
     def finish(self, kv: torch.Tensor) -> torch.Tensor:
+        # 池化完成 → 转 bf16 → RMSNorm → 得到最终的 pre-RoPE latent。
+        # ★ 只做到 norm：RoPE 与 fp4 量化在写入侧完成，因为压缩后的 latent
+        #   对应"组起点"的位置（group_pos），必须等分好组才知道相位。
         return self.norm(kv.to(torch.bfloat16))
 
     @staticmethod
     def pool_pairs(kv2: torch.Tensor, score2: torch.Tensor) -> torch.Tensor:
-        """kv2, score2 [n, 2, D] fp32 -> [n, D]"""
+        """kv2, score2 [n, 2, D] fp32 -> [n, D]
+
+        C2 的池化：对【每个通道 d】在 2 个 token 上做 softmax，再对 kv 加权求和：
+            α[t][d] = exp(score2[t][d]) / Σ_t' exp(score2[t'][d])
+            out[d]  = Σ_t α[t][d] · kv2[t][d]
+
+        ★ softmax 的轴是 dim=1（token 维），不是通道维 → score 是"逐通道打分"
+          （512 维），不是"每 token 一个标量"。这就是 wgate 是 [512, 5120]
+          而不是 [1, 5120] 的原因。
+        ★ 必须在 gather 之后做：α 依赖同一对的两个 token，跨 rank 边界会缺一半。
+        """
         return (kv2 * score2.softmax(dim=1)).sum(dim=1)
 
 
@@ -227,9 +299,38 @@ def _small_weights_proj_max_m(n_heads: int, hidden_size: int) -> int:
 
 
 class DeepseekV41Indexer(nn.Module):
-    """Scores compressed positions with a small fp4 side attention; only a
-    kv_source layer owns index keys. Projections are replicated across TP: every
-    rank scores with all heads, so the top-k needs no cross-rank reduction."""
+    """稀疏检索的"打分器"：给每个 query 行选出 top-k 个压缩位置（供 attention 读）。
+
+    ==================================================================
+    两个角色，由 owns_k 决定
+    ==================================================================
+        owns_k=True  （kv_source 层：L2/L8/L14/L20）
+            · 生产 index-K：wk(latent) → norm → RoPE → fp4，写进 index 池
+            · 同时给自己那 1/8 query 行打分
+        owns_k=False （Reindex 层：L24/L28/L32/L36）
+            · 没有 wk / k_norm，只读【别人写好的】index-K（L20 那份 C1）
+            · 打分范围被候选块（candidate blocks）进一步缩小
+
+    ==================================================================
+    计算链
+    ==================================================================
+        index-K（每压缩位置一个，128 维）：
+            κ = RMSNorm(W_k · latent)          latent 来自压缩器（512 维）
+            k = RoPE(κ) → fp4 伪量化            写入 index 池（每 rank 全量副本）
+        query（每 token 一个，32 头 × 128 维）：
+            q = Wq_b(q_lora) → [t, 32, 128] → RoPE → fp4
+        score（逐头 ReLU 后加权求和）：
+            s[t, n] = Σ_h ReLU(q[t,h]·k[n]) · w[t,h],   w = weights_proj(hidden) × scale
+        再对 s 做 top-k（或"候选块 + 块内 top-k"两阶段）。
+
+    ==================================================================
+    为什么 index-K 在 LS 下也不分片
+    ==================================================================
+        每个 rank 都要用【自己那 1/8 query 行】×【全量 index-K】打分，
+        得到的 top-k 只属于自己那些行，不需要跨 rank 汇总。
+        若把 index-K 也按层切，Reindex 层（L24/28/32/36，分散在 r4-r7）
+        就得到 r4 去取 L20 的 key —— 给"省通信"的设计倒着加通信。
+    """
 
     def __init__(
         self,
@@ -282,6 +383,10 @@ class DeepseekV41Indexer(nn.Module):
             self.k_norm = RMSNorm(self.index_head_dim, config.rms_norm_eps)
 
     def forward_wk(self, latent: torch.Tensor) -> torch.Tensor:
+        # latent [n, 512] → [n, 128]，一次小 GEMM（K=512, N=128）。
+        # 小 M 时走专用 n128k512 kernel（通用 cuBLAS 在这个形状下 launch 开销占比高）；
+        # 形状不支持时退回 nn.Linear —— 注意 JIT kernel 是 raise 而不是静默降级，
+        # 所以这里必须显式判断。
         from sglang.kernels.ops.gemm.small_gemm_bf16 import (
             can_use_n128k512_gemm,
             n128k512_gemm_bf16,
@@ -295,7 +400,19 @@ class DeepseekV41Indexer(nn.Module):
         return self.wk(latent)
 
     def index_keys(self, latent: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
-        """Pre-RoPE latents [n, D] -> fp4-rounded index keys [n, index_head_dim]."""
+        """Pre-RoPE latents [n, D] -> fp4-rounded index keys [n, index_head_dim]。
+
+        三步，缺一不可：
+            ① W_k 投影     512 → 128（逐 token，小 GEMM）
+            ② RMSNorm(128) 稳定 fp4 的动态范围（否则 scale 会被离群值拉爆）
+            ③ RoPE + fp4   _rope_fq4：按 pos 施加旋转，再伪量化到 fp4 网格并
+                           反量化回 bf16（per-32 UE8M0 scale）
+
+        ★ 输入是【压缩器输出的 latent】，既不是 hidden，也不是主 KV。
+          所以只要 latent 到手（全序列），index-K 就能本地算出来 → 零通信。
+        ★ 只有 owns_k 的层才有 wk/k_norm；其它层调用会 AttributeError，
+          调用方（_low_ratio_compress_torch 的 fuse_index_store）必须先判 owns_k。
+        """
         k = self.k_norm(self.forward_wk(latent))
         return _rope_fq4(k, freqs, self.rope_head_dim)
 
@@ -305,8 +422,17 @@ class DeepseekV41Indexer(nn.Module):
         freqs: torch.Tensor,
         positions: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """freqs per token, or the whole table with positions (gathered inside the
-        fused RoPE launch)."""
+        """每 token 的 32 头 query，形状 [t, 32, 128]。
+
+        与 index_keys 的三点区别：
+          · 输入是 q_lora（1280 维，query 链的低秩中间量），不是 latent
+          · 32 个头（打分用），而 index-K 只有 1 个头
+          · 同样过 RoPE + fp4，量化粒度与 K 保持一致（per-32 UE8M0）
+
+        positions 传 None：freqs 已是每 token 一份；
+        传 positions    ：freqs 是整表，在 fused RoPE launch 内部按位置 gather，
+                          省掉一次显式索引。
+        """
         q, _ = self.wq_b(q_lora)
         q = q.view(q.shape[0], self.n_local_heads, self.index_head_dim)
         return _rope_fq4(q, freqs, self.rope_head_dim, positions=positions)
@@ -325,12 +451,28 @@ class DeepseekV41Indexer(nn.Module):
         return self.softmax_scale * self.n_heads**-0.5
 
     def head_weights(self, x: torch.Tensor) -> torch.Tensor:
+        # weights_proj：hidden(5120) → n_heads(32)，得到"每个头的话语权"。
+        # 缩放 = index_head_dim^-0.5 · n_heads^-0.5：
+        #   前一项是点积的常规缩放（与 attention 的 1/sqrt(d) 同源），
+        #   后一项让"多头求和"的量级不随头数膨胀。
+        # 小 M 时走 n32k5120 专用 GEMM（N=32 太窄，通用 kernel 效率低）。
         return self.head_weights_raw(x) * self.head_weight_scale
 
     def scores(
         self, q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor
     ) -> torch.Tensor:
-        """q [t, H, d], k [n, d], weights [t, H] -> [t, n], summed over all heads."""
+        """q [t, H, d], k [n, d], weights [t, H] -> [t, n], summed over all heads。
+
+        两步：
+            ① 逐头点积：s[b,h,n] = q[b,h,:] · k[n,:]
+            ② ReLU + 逐头加权：out[b,n] = Σ_h ReLU(s[b,h,n]) · w[b,h]
+
+        ★ 为什么用 ReLU 而不是 softmax：
+          softmax 会把分数归一化到"该 query 的分布内"，不同请求/不同层的分数
+          就不可比；而 top-k 只需在本 query 内排序，但【候选块选择】需要跨
+          query 比较块内最大值，所以这里保留原始（只有正贡献）的量级。
+        ★ 输出转 float()：后续 top-k 与阈值比较都在 fp32 上做，避免 bf16 抖动。
+        """
         s = torch.einsum("bhd,nd->bhn", q, k)
         s = (s.relu() * weights.unsqueeze(-1)).sum(dim=1)
         return s.float()

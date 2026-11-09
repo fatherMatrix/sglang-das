@@ -357,16 +357,66 @@ class SchedulerBatchResultProcessor:
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
+        """prefill / extend 批的结果处理 —— **KV 入树的唯一入口**（全文 270 行，按 5 段读）。
+
+        ══════════════════════════════════════════════════════════════════
+        本函数只做五件事（按执行顺序，代码里用 ①②③④⑤ 标注）：
+        ══════════════════════════════════════════════════════════════════
+          ① 开一组分配          free_group_begin()                :361
+          ② 把结果搬回 CPU      copy_done.synchronize() + tolist()   :364-392
+          ③ 逐请求循环（核心）  for i, (req, next_token_id) …        :422-560
+               3.1 判"这一批输出要不要提交"（should_commit_output）  :423-435
+               3.2 追加 hidden states（可选）                        :436-450
+               3.3 跳过：混合批里已在 decode 的 req / 被 retract 的   :452-458
+               3.4 分两支 ★★                                       :460-560
+                     A. inflight_middle_chunks <= 0（本请求收尾）
+                          → 判 finish → 【KV 入树】→ 附带输出
+                     B. > 0（还有下一个 chunk）
+                          → 不发布、不释放、不流式，只减计数
+          ④ 收尾三件套          consume_auxiliary_output → free_group_end → stream_output
+          ⑤ 统计                report_prefill_stats
+        ══════════════════════════════════════════════════════════════════
+
+        ★ 为什么说它是"KV 入树的唯一入口"（文档 8·1·1）：
+            forward 里各层已经把 KV 写进 L1，但此时它只是"请求私有的
+            out_cache_loc"，radix 树里还没有任何登记。本函数在 3.4 里逐请求决定：
+
+              req.finished()          → release_kv_cache(checkpoint=True)   发布 + 释放
+              未完成（chunked/decoding）→ checkpoint_kv_cache(req)           只发布本 chunk
+
+            两条都走到：
+              tree_cache.checkpoint(up_to=…) → checkpoint_into_tree → insert
+              → 树产生 BackupKV → _execute_and_commit_kv_backup → controller.write（入队）
+              → 等 Scheduler.process_batch_result 末尾的 flush_pending_backups 真正提交。
+
+        ★ 一个必须记住的顺序约束：
+            【先 insert，后 free】（都在 3.4 里，release_kv_cache 内部按此顺序）。
+            反过来的话，备份要读的 slot 可能已被别的请求复用 → 搬走别人的 KV。
+
+        ★ 两种模型共用同一套 KV 规则：
+            生成式（self.is_generation=True）和 embedding/reward（else 分支）
+            都是"finished → 发布后释放；未完成 → 只发布"，差别只在输出内容。
+        """
         skip_stream_req = None
+        # ① 一"组"分配的开始：本批内的 free 会攒到 free_group_end 统一归还，
+        #    避免逐条 free 时反复加锁 / 反复触发 allocator 的合并逻辑。
         self.token_to_kv_pool_allocator.free_group_begin()
 
+        # ══════════════════════════════════════════════════════════════════
+        # 大分支一：生成式模型（有 logits / 采样 token）
+        # ══════════════════════════════════════════════════════════════════
         if self.is_generation:
+            # ② 把设备上的结果"落地"到主机：
+            #    copy_done 是 forward 里记录的一个事件 —— 等它完成，
+            #    保证接下来 tolist()/cpu() 拿到的是本次 forward 的输出而不是上一批的。
             if result.copy_done is not None:
                 result.copy_done.synchronize()
+            # 辅助输出（routed experts / indexer topk 等）在 batch 内的起始偏移
             auxiliary_output_starts = self.snapshot_auxiliary_output_starts(
                 batch, result
             )
             auxiliary_output = result.auxiliary_host_output
+            # 这两个是"调试/训练用"的旁路产物，尽快 finalize 掉释放显存
             if result.routed_experts_output is not None:
                 result.routed_experts_output.finalize()
                 result.routed_experts_output = None
@@ -374,6 +424,11 @@ class SchedulerBatchResultProcessor:
                 result.indexer_topk_output.finalize()
                 result.indexer_topk_output = None
 
+            # 把 result 里的四样东西解包成局部变量（下面循环要用）
+            #   logits_output                  采样前的 logits（含 hidden / logprobs）
+            #   next_token_ids                 每个请求这一轮采样出的 token
+            #   extend_input_len_per_req       每请求本批输入的 token 数
+            #   extend_logprob_start_len_per_req  logprob 的起点（用于切片）
             (
                 logits_output,
                 next_token_ids,
@@ -386,11 +441,14 @@ class SchedulerBatchResultProcessor:
                 result.extend_logprob_start_len_per_req,
             )
 
-            # Move next_token_ids and logprobs to cpu
+            # ── ② 续：把"要拿在主机手上用"的张量搬回 CPU ──
+            #    next_token_ids 是唯一的强制 D2H（每个请求一个 token，很小），
+            #    后面的 logprobs / sampling mask 按需再搬。
             next_token_ids = next_token_ids.tolist()
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
+            # PP 场景的校验：非末 stage 不应该有输出通信（早失败优于静默错）
             self._validate_pp_skip_output_comm(batch, result)
 
             hidden_state_offset = 0
@@ -398,10 +456,32 @@ class SchedulerBatchResultProcessor:
                 batch,
             )
 
-            # Check finish conditions
-            logprob_pt = 0
+            # ══════════════════════════════════════════════════════════════
+            # ③ 逐请求循环 —— 本函数的主体。
+            #    每个请求都走 3.1 → 3.2 → 3.3 → 3.4，
+            #    其中只有 3.4 会碰 KV（入树 / 释放）。
+            # ══════════════════════════════════════════════════════════════
+            logprob_pt = 0        # logprob 在一整块 logits 里的游标（跨请求累加）
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
+                # ── 3.1 "输出提交"：这一轮采到的 token 算不算数？ ──
+                #
+                # 前置知识：**一次 forward 只产出 1 个 token**
+                #   prefill  ：对输入最后一个位置采样 → 得到"第一个生成 token"
+                #   decode   ：对当前最后一个位置采样 → 得到"下一个 token"
+                # 但这 1 个 token 有三种情况【不是】该请求真正的下一个 token，
+                # 一旦 append 进 req.output_ids 就会污染输出（重复/乱序/错字）：
+                #
+                #   ① req.finished()                —— 已经结束，再 append 就重复了
+                #   ② req.is_retracted              —— 正在被驱逐/恢复（KV 已搬走或待搬回），
+                #                                      这一轮采样结果不代表请求状态
+                #   ③ inflight_middle_chunks > 0    —— 这是 chunked prefill 的中间 chunk：
+                #                                      本次喂进去的这段不是请求的结尾，
+                #                                      在它的末尾采样毫无意义
+                #                                      （真正的 token 要等最后一段才采）
+                #
+                # "提交" = append 到 req.output_ids + update_finish_state() + 流式发出。
+                # 不提交时 token 会被直接丢弃（下面的 else 分支只减计数）。
                 should_commit_output = (
                     not req.finished()
                     and not req.is_retracted
@@ -415,6 +495,9 @@ class SchedulerBatchResultProcessor:
                     sampling_mask_finish_reason = self.get_sampling_mask_finish_reason(
                         status=status
                     )
+                # ── 3.2 追加 hidden states（仅 batch.return_hidden_states）──
+                #    这是"给上层要 hidden"的旁路：按请求切片累积到输出缓冲，
+                #    与 KV 无关，失败不影响 KV 入树。
                 if (
                     batch.return_hidden_states
                     and logits_output.hidden_states is not None
@@ -431,6 +514,10 @@ class SchedulerBatchResultProcessor:
                         ),
                     )
 
+                # ── 3.3 跳过：本请求这一轮什么都不做 ──
+                #    · 已结束且不是中间 chunk（混合批里已转 decode 的请求）
+                #    · 被 retract（已被驱逐，等恢复）
+                #    ★ 只是"不提交/不流式"，它的 KV 已在之前的收尾里处理过。
                 if (
                     req.finished() and req.inflight_middle_chunks <= 0
                 ) or req.is_retracted:
@@ -439,9 +526,19 @@ class SchedulerBatchResultProcessor:
                     # drain its accounting without streaming it.
                     continue
 
+                # ══════════════════════════════════════════════════════════
+                # 3.4 本请求【收尾分支】：inflight_middle_chunks <= 0 表示
+                #     "这是它最后一段 prefill"，可以判 finish、可以入树。
+                #     （> 0 的是中间 chunk，见下面的 else 分支）
+                # ══════════════════════════════════════════════════════════
                 if req.inflight_middle_chunks <= 0:
                     req.time_stats.set_prefill_finished_time()
 
+                    # ── 3.4.1 判 finish：三条互斥路径 ──
+                    #   ① sampling mask 已给出结束原因 → 直接按它结束（不 append token）
+                    #   ② beam search → 由 beam 组统一决定结束语义（token 已在 relay 点 append）
+                    #   ③ 常规 → append 本轮的 next_token_id，再由 update_finish_state()
+                    #      判断（EOS / 长度上限 / stop 串 …）
                     if sampling_mask_finish_reason is not None:
                         req.to_finish = sampling_mask_finish_reason
                         req.update_finish_state(0)
@@ -467,7 +564,14 @@ class SchedulerBatchResultProcessor:
                         and not batch.spec_algorithm.is_none()
                     ):
                         req.kv.kv_committed_len += 1
+                    # ── 3.4.2 ★★ KV 入树的两个分支（文档 8·1·1 的核心）──
+                    #    到这一步"KV 已在 L1 写好"，接下来决定它能否进树、何时释放。
                     if req.finished():
+                        # ── 分支 A：请求跑完了 → 发布最后一次 + 释放设备槽位 ──
+                        #   checkpoint=True 表示"这一批 token 先入树"，随后
+                        #   release_kv_cache 会 free 掉请求私有的 out_cache_loc；
+                        #   若 backup 失败（sampling mask 场景）则 checkpoint=False，
+                        #   整段直接丢弃（宁可不缓存，也不留下一段无法回收的树节点）。
                         if sampling_mask_finish_reason is None:
                             self._maybe_collect_routed_experts(req)
                             self._maybe_collect_indexer_topk(req)
@@ -478,10 +582,16 @@ class SchedulerBatchResultProcessor:
                         )
                         req.time_stats.set_completion_time()
                     elif not batch.decoding_reqs or req not in batch.decoding_reqs:
+                        # ── 分支 B：本批只是 chunked prefill 的一小段 ──
+                        #   还要继续 prefill/decode，不能释放；但要先把这一段
+                        #   【登记进树】——否则这段已算好的 KV 下一 chunk 无法复用。
+                        #   up_to = req.extend_end（见 common.checkpoint_kv_cache）。
                         checkpoint_kv_cache(req, self.tree_cache)
                         if get_memory().enable_hisparse:
                             self.hisparse_coordinator.admit_request_into_staging(req)
 
+                    # ── 3.4.3 附带输出（与 KV 无关，纯"把结果交给客户端"）──
+                    #    顺序很讲究：先把可能"提前结束"的分支处理完，再继续。
                     if sampling_mask_finish_reason is None:
                         self._maybe_collect_customized_info(i, req, logits_output)
 
@@ -510,15 +620,20 @@ class SchedulerBatchResultProcessor:
                             already_advanced=result.grammar_advanced,
                         )
 
+                # ══════════════════════════════════════════════════════════
+                # 3.5 中间 chunk 分支（inflight_middle_chunks > 0）：
+                #     prefill 还没跑完，本段只是"半成品"。
+                #     ★ 这里【不发布、不释放】——所以这类请求的 KV 会一直在
+                #       "已写 L1 但未入树"的状态里，直到最后一段才进 3.4。
+                # ══════════════════════════════════════════════════════════
                 else:
                     # being chunked reqs' prefill is not finished
                     req.inflight_middle_chunks -= 1
-                    # There is only at most one request being currently chunked.
-                    # Because this request does not finish prefill,
-                    # we don't want to stream the request currently being chunked.
+                    # 同一时刻最多只有一个请求处于 chunked 状态；
+                    # prefill 没跑完不能流式输出（半成品 token 没有意义）。
                     skip_stream_req = req
 
-                    # Incrementally update input logprobs.
+                    # 增量补 input logprobs（老 chunk 的 logprob 还没发出去）
                     if batch.return_logprob:
                         logprob_pt = self._apply_chunked_prefill_logprobs(
                             req=req,
@@ -531,6 +646,7 @@ class SchedulerBatchResultProcessor:
 
                     req.time_stats.set_last_chunked_prefill_finish_time()
 
+            # ③ 结尾：把旁路输出（routed experts / indexer topk 等）交给消费者
             if auxiliary_output is not None:
                 self.consume_auxiliary_output(
                     batch,
@@ -538,6 +654,11 @@ class SchedulerBatchResultProcessor:
                     auxiliary_output_starts,
                 )
 
+        # ══════════════════════════════════════════════════════════════════
+        # 大分支二：embedding / reward 模型（没有采样 token，只有向量）
+        #   结构与生成式完全同构：一样的"finished → 发布后释放；否则只发布"。
+        #   差别只在 3.x 的"附带输出"（这里有 embedding 而没有 token/grammar）。
+        # ══════════════════════════════════════════════════════════════════
         else:  # embedding or reward model
             if result.copy_done is not None:
                 result.copy_done.synchronize()
@@ -565,6 +686,8 @@ class SchedulerBatchResultProcessor:
                     req.output_ids.append(0)
                     req.update_finish_state()
 
+                    # 与生成式同一套两分支：跑完 → 发布后释放；未跑完 → 只发布。
+                    # （embedding 模型也有 KV 池，前缀复用规则完全一样）
                     if req.finished():
                         release_kv_cache(req, self.tree_cache, checkpoint=True)
                         req.time_stats.set_completion_time()
@@ -572,14 +695,23 @@ class SchedulerBatchResultProcessor:
                         checkpoint_kv_cache(req, self.tree_cache)
                 else:
                     # being chunked reqs' prefill is not finished
+                    # 中间 chunk：不发布、不释放，只把计数减一。
                     req.inflight_middle_chunks -= 1
                     req.time_stats.set_last_chunked_prefill_finish_time()
 
+        # ④-A 结束"一组"分配：本批攒下的 free 一次性归还给 allocator。
+        #    ★ 注意顺序：先完成上面的 insert/checkpoint（它们要读这些 slot 的映射），
+        #      再统一 free —— 否则会把即将备份的页提前交还出去。
         self.token_to_kv_pool_allocator.free_group_end()
+
+        # ④-B 流式输出：把本批新增的 token / logprob 推给 detokenizer。
+        #    skip_stream_req = 正在 chunked prefill 的那个请求（半成品不流式）。
+        #    ★ 必须在 free_group_end 之后：此时 KV 已经入树，输出与 KV 互不影响。
         self.output_streamer.stream_output(
             batch.reqs, batch.return_logprob, skip_stream_req
         )
 
+        # ⑤ 统计上报（decode→extend 转换出的批没有 prefill 统计，跳过）
         can_run_cuda_graph = result.can_run_cuda_graph
         # None on decode->extend converted batches; they are decode work and
         # have no prefill stats to report.
@@ -725,6 +857,43 @@ class SchedulerBatchResultProcessor:
         extend_input_len: int,
         store: bool = True,
     ) -> int:
+        """把本请求这一段 prefill 的 hidden states 摘出来，挂到 req 上（供回传客户端）。
+
+        ── 什么时候会走到这里（三种触发源，取"要得最多"的那个）─────────────
+          capture_hidden_mode = max( batch.return_hidden_states_mode,   ← 本批请求的诉求
+                                     server 级 return_hidden_states_mode,← --return-hidden-states-mode
+                                     spec_info.capture_hidden_mode )   ← 投机解码内部诉求
+
+          · 用户显式要（RLHF 采样 / reward / embedding / 蒸馏）：
+              服务端 `--return-hidden-states-mode {last,full}`
+              （或 `--enable-return-hidden-states` = full），
+              请求级 `return_hidden_states: true | "last"`。
+          · 投机解码（EAGLE / DSpark）：draft 模型要吃 target 的 hidden，
+              由 spec_info.capture_hidden_mode 设置（FULL/LAST），与用户参数无关。
+          · PD 分离 / EPD 之类需要把 prefill 的 hidden 交给下游的阶段。
+
+          注意 max() 的语义：NULL(0) < LAST(1) < FULL(2)，
+          只要有一方要 FULL，就按 FULL 抓（多抓不会错，少抓会算不出来）。
+
+        ── 两个模式 ────────────────────────────────────────────────────────
+          FULL：本请求在 logits_output.hidden_states 里占 [start, start+extend_input_len)
+                return_hidden_states is True   → 整段都存
+                return_hidden_states == "last" → 只存最后一行（省内存）
+          LAST：缓冲里每个请求只写了 1 行（其最后一个 token），取 [index] 即可。
+
+        ── offset 是"整个 batch 的游标"，不是本请求的偏移 ──────────────────
+          hidden_states 是【整个 batch 拼接】的，所以无论存不存，指针都必须
+          前进 extend_input_len（FULL）/ 1（LAST）；否则后面的请求会错位。
+
+        ── store=False 的含义（与 3.1 的 should_commit_output 同源）──────────
+          这一轮的输出不算数（中间 chunk / retracted / sampling mask 结束），
+          于是【只推进指针、不 append 到 req】—— 既不给客户端，也不占内存。
+
+        ── 代价 ────────────────────────────────────────────────────────────
+          `.cpu().tolist()` 是真实的 D2H + 逐元素转 Python 对象：
+          FULL 模式下 prefill 1000 token 就是 1000 × hidden_size 个 float 落地，
+          很贵。所以默认关闭，只在需要训练/reward 的离线或小批量场景开启。
+        """
         if capture_hidden_mode.is_full():
             start = hidden_state_offset
             hidden_state_offset += extend_input_len

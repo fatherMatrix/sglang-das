@@ -267,16 +267,87 @@ def match_kv_cache(
 
 
 def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
-    """Publish what the running request has computed so far, unless it is
-    barred from the tree."""
-    # The tree reads req.finished() to tell a checkpoint from the final
-    # insert; a finished request belongs in release_kv_cache.
+    """把【请求到目前为止算好的 KV】发布进 radix 树（不释放设备槽位）。
+
+    ★ 这是 KV 从"请求私有"变成"可被复用"的那一刻（文档 8·1·1 分支 B）。
+      调用时机：chunked prefill 的每个 chunk 之后、或 decode 中途
+                （见 batch_result_processor.process_batch_result_prefill :481/:572）。
+
+    三个关键点：
+      · up_to = req.extend_end —— 只发布【本 chunk 末尾】为止，不是整个请求；
+        下一个 chunk 从 extend_end 继续（最后一行 req.prefix_len = req.extend_end）。
+      · 只改树的账，不碰设备槽位：KV 仍在原地，树里记的是同一批 slot 号；
+        free 由 release_kv_cache（请求结束时）负责。
+      · 可以被 skip_radix_cache_insert 关掉（例如临时请求），
+        但 allow_radix_cache_insert_once 允许"就这一次"破例。
+
+    ══════════════════════════════════════════════════════════════════
+    ★ 本函数只是一道【闸门】，SWA 的特殊处理全在下游 —— 别在这里找
+    ══════════════════════════════════════════════════════════════════
+    预置知识：SWA 只看最后 W 个位置，滑窗外的 KV【永远不会再被读到】，
+    所以它必须尽早 free；但 free 之后节点的 key（长度）还在 —— 这种
+    "有长度、没 KV" 的节点叫【墓碑（tombstone）】，用
+    component_data[SWA].value is None 表示，配套 req.kv.evicted_seqlen 记录
+    "前 N 位已作废"。SWA 的全部特殊处理都围绕"墓碑"展开：
+
+      ① 插入时按墓碑边界劈节点
+         swa.py::_clip_to_window      live_start = max(start, evicted_seqlen)
+                                      前段不写 value；边界处 _split_node 劈开
+      ② 叶子 cap 在一个窗口内
+         swa.py::_maybe_split_leaf_for_swa_lock
+                                      否则一个长 chunk 的叶子会锁住整段 SWA 池
+      ③ 分支点截断
+         swa.py::prepare_for_caching_req → insert_params.swa_branching_seqlen
+                                      分叉点之后的 SWA 只属当前请求，共享无价值
+      ④ 插入前先还掉窗口外的槽
+         common.py::free_swa_out_of_window_slots
+                                      （由 checkpoint_into_tree 第 ④ 步调用）
+
+    它们的统一入口在：
+        checkpoint_kv_cache  →  tree_cache.checkpoint()
+                                  → checkpoint_into_tree（unified_radix_cache.py:1101）
+                                       ├ ② comp.prepare_for_caching_req(...)   ← ①③
+                                       ├ ④ comp.free_out_of_window_slots(...)  ← ④
+                                       └ insert() → swa._clip_to_window        ← ①②
+
+    ★ prompt 捐献（prompt donation）也走本函数
+        DSV4 PD decode 侧默认 skip_radix_cache_insert=True（压缩 sidecar
+        在 decode 阶段重插不安全）。但 decode 第一轮之后，会由
+        batch_result_processor._maybe_insert_dsv4_decode_radix_prompt 把
+        **prompt 段**捐给树一次：
+            set_evicted_seqlen(SWA, prompt_len)    ← SWA 段做墓碑，不捐
+            force_radix_leaf_creation = True       ← 强制新叶子（full-only）
+            allow_radix_cache_insert_once = True   ← 让下面这段放行一次
+        捐完立刻清标志（用完即焚），避免后续 decode 步把未定稿的输出塞进树。
+    """
+    # 树用 req.finished() 区分"中途发布"与"最终发布"：
+    #   跑到这里说明还没结束；已结束的请求必须走 release_kv_cache。
     assert not req.finished(), f"checkpointing finished request {req.rid}"
+
+    # ── allow_radix_cache_insert_once：给 skip_radix_cache_insert 开一个"一次性后门" ──
+    #   背景：三类请求默认【不许进树】（skip_radix_cache_insert = True）
+    #     ① fake/synthetic 压测请求（schedule_batch.py:1369）—— KV 是假的，进树会污染缓存
+    #     ② beam search 的 leader（beam_search/coordinator.py:221）——
+    #        它后半段是"beam 路径"，会分叉，不是可共享前缀
+    #     ③ DSV4 + PD decode（disaggregation/decode.py:2820）——
+    #        压缩 sidecar 在 decode 阶段重插不安全，整段插入被禁
+    #
+    #   但 ③ 有一个例外：decode 第一轮之后要**把 prompt 前缀捐给树**一次
+    #   （_maybe_insert_dsv4_decode_radix_prompt，batch_result_processor.py:184）。
+    #   那个函数会先把本标志置 True，于是这里放行一次；放行后立刻清掉
+    #   （用完即焚），避免后续 decode 步把"还没定稿的输出 token"也塞进树。
+    #
+    #   用 getattr 是因为该属性只由 DSV4 的这条路径设置，普通 Req 上没有。
     allow_once = getattr(req, "allow_radix_cache_insert_once", False)
+
+    # 允许发布 → 真正入树（可能被 skip 挡住）
     if not req.skip_radix_cache_insert or allow_once:
         req.allow_radix_cache_insert_once = False
+        # ★ 入树：内部是 checkpoint → checkpoint_into_tree → insert，
+        #   树的 BackupKV action 会在这里触发 L1→L2 备份（write_through 策略下）。
         tree_cache.checkpoint(req, up_to=req.extend_end)
-    # The next extend resumes after this one, published or not.
+
+    # 无论是否发布，下一段 prefill 都从本次末尾继续（prefix_len 是"已算到哪"）。
     req.prefix_len = req.extend_end
 
 
@@ -317,7 +388,19 @@ def _evict_until_allocatable(
 def dsv41_dspark_needs_rebootstrap(
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
 ) -> bool:
-    """V4.1's request-scoped pair ring and draft KV cannot use CPU tensor backup."""
+    """V4.1's request-scoped pair ring and draft KV cannot use CPU tensor backup.
+
+    ★ 为什么 retraction 要走"重新 prefill"而不是常规的 CPU 备份/恢复：
+      V4.1 的 C2 配对环（pair ring）和 DSpark 的 draft KV 都是"按请求存放的
+      请求级状态"，不是按 token 线性寻址的 KV，无法用一块连续的 CPU 张量
+      拷回来。所以被抢占（retraction）后，只能让 P 侧重新 prefill 并重放
+      边界 token，把请求级状态重新构建出来。
+
+    触发条件是两个"与"关系：
+      · 投机算法是 DSPARK；且
+      · 池是 V4 池且压缩比里含 2（即 V4.1 形态）。
+    两者都成立才走重算路径 —— V4 Pro 没有 ratio-2 层，因此不会触发。
+    """
     if str(get_spec().speculative_algorithm).upper() != "DSPARK":
         return False
 
@@ -394,10 +477,22 @@ def discard_kv_cache_backup(
 
 
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
-    """Give the request's kv row back; with ``checkpoint`` the tree first keeps
-    what it can key."""
+    """请求结束时归还它的 KV 行：**先发布进树（可选），再释放设备槽位**。
+
+    ★ 这是 KV 生命周期里"最后一次入树 + 真正 free"的地方（文档 8·1·1 分支 A）。
+      与 checkpoint_kv_cache 的差别只有两点：
+        · up_to 用 owned_kv_len（整个请求）而不是 extend_end（本 chunk）；
+        · 发布完立刻 free 设备槽位 —— 因为请求不会再算了。
+
+      ★ 顺序不能反：
+          insert（读 slot 映射、产生 BackupKV）
+            → free（把 slot 交还 allocator）
+        如果先 free 再 insert，备份时读到的 slot 可能已被别的请求复用，
+        搬走的就是别人的 KV（静默错误）。所以 free 一定在 checkpoint 之后。
+    """
     assert (not req.kv.holds_kv) == req.kv.is_kv_released
-    # A mamba-capable cache may alloc mamba state before alloc KV cache
+
+    # ── ① 还没分配过 KV（只有 mamba state）：直接还 mamba 槽位就结束 ──
     if not req.kv.holds_kv:
         assert tree_cache.supports_mamba(), (
             "Only a mamba-capable tree cache allows freeing before alloc"
@@ -409,29 +504,45 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
             )
             req.kv.mamba_pool_idx = None
         return
+
+    # ── ② 流式会话可能"接管"这行 KV（不释放，留给下一个请求复用）──
     if tree_cache.claim_kv_row(req):
         # A streaming session detached the kv record to keep the row.
         assert not req.kv.holds_kv
         return
 
+    # ── ③ 要发布的范围：本请求自己拥有的那一段（不含受保护的前缀）──
     owned_kv_len = req.owned_kv_len()
     checkpoint = checkpoint and not req.skip_radix_cache_insert
     if checkpoint:
-        # A tree that takes over component state (mamba) must see the request
-        # finished, or the insert forks the state and the slot leaks.
+        # 接手组件状态（mamba）的树必须看到"已结束"，否则 insert 会复制状态、槽位泄漏。
         assert req.finished() or not tree_cache.supports_mamba(), (
             f"releasing unfinished request {req.rid} into a mamba tree"
         )
-        # The fill-id array lags output_ids until the next prepare_for_decode.
+        # fill-id 数组滞后于 output_ids，直到下一次 prepare_for_decode 才更新。
         req.refresh_fill_ids()
+        # ★ 最终入树：InsertParams 的 key 来自 token ids，value 来自 req_to_token 的 slot。
+        #   树的 BackupKV action 在这里触发 L1→L2 备份（write_through 策略下）。
         tree_cache.checkpoint(req, up_to=owned_kv_len)
-    # The protected prefix is not this req's to free.
+
+    # ── ④ 释放：只还"树没接手"的那一段，不是整段 KV ──
+    #   checkpoint_into_tree 末尾有一句
+    #       req.kv.cache_protected_len = len(new_indices)
+    #   即：入树成功后，保护长度被推进到"树真正拥有的长度"（页对齐后的前缀）。
+    #   所以这里的区间 [cache_protected_len, owned_kv_len) 通常只剩
+    #   **页对齐余下的尾巴**（< page_size 个 token）；如果 checkpoint=False，
+    #   则是"整段都没进树"，这段会被完整丢弃。
+    #   ★ 交给树的那部分 KV **不会**在这里释放 —— 它已经变成可复用的前缀缓存。
+    #   ★ 归还走 allocator 的延迟队列（本批由 free_group_begin/end 包住），
+    #     真正的 free_pages 更新发生在 process_batch_result_prefill 的批末。
     tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
     tree_cache.unlock(req.lock)
     req.lock = None
+    # 预分配多出来的尾部（kv_allocated_len > owned_kv_len）也要还掉
     _release_overallocated_kv_indices(
         req, owned_kv_len, req.kv.kv_allocated_len, tree_cache
     )
+    # 通知树"这个 req 走了"：清理组件状态；checkpointed=True 时跳过（已交接给树）
     tree_cache.on_release(req, checkpointed=checkpoint)
 
     # The DSV4-NPU ReqToTokenPool subclass's free() additionally releases the

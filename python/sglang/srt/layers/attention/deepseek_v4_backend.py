@@ -649,11 +649,69 @@ def _copy_or_replace(dst, src):
 
 @dataclass
 class DSV4AttnMetadata:
+    """一次 forward 的 core 元数据：回答"某一【行】token 该读哪些 KV"。
+
+    ★ 先纠正一个最容易产生的误读：**这个类只有 1 个实例**，不是"每个 token
+      一个对象"。所谓"每 token 一行"，说的是它里面每个张量字段的第 0 维长度
+      = token 数；取值写法是 t[i]（张量第 i 行），不是 obj[i]。
+
+        N = 3000 时：
+          DSV4AttnMetadata          ← 1 个实例
+            ├─ seq_lens_casual      torch.Size([3000])       3000 行
+            ├─ positions_casual     torch.Size([3000])       3000 行
+            ├─ page_table           torch.Size([3000, 12])   3000 行 × 12 列
+            └─ swa_page_indices     torch.Size([3000, 64])   3000 行 × 64 列
+
+      做成"一 token 一对象"既不可能也没必要：kernel 要连续张量、图捕获要固定
+      形状，而对象列表两样都给不了。
+
+    ★ 字段按"家族"分组（V4.1 只有 c1/c2，V4 Pro 只有 c4/c128）：
+        基础       page_size / page_table / index_topk / present_ratios / low_ratios
+        因果       seq_lens_casual / positions_casual
+        SWA        swa_page_indices / swa_topk_lengths / swa_out_cache_loc
+        写落点     raw_out_loc / c1_out_loc / c2_out_loc / c4_out_loc / c128_out_loc
+        长度       c1..c128_topk_lengths_clamp1 / c128_page_indices
+        稀疏工作区 c{1,2,4}_sparse_{page_indices, raw_indices, topk_lengths}
+        调度       c{0,1,2,4,128}_flashmla_metadata
+        合并表     trtllm_*（decode / prefill 各一套，给 TRT-LLM 后端用）
+        窗口       request_window_layout（encoder replay）
+
+    ★ 两组字段在 CP 重排时待遇不同（见 apply_cp_reindex）：
+        读侧（page_table / seq_lens_casual / positions_casual / swa_*）
+            → 按行切片，变成 N/cp_size 行
+        写侧（*_out_loc）
+            → 不切，保持全局 N 行（压缩器要按全局顺序写整段状态）
+
+    本类挂在 DSV4Metadata.core_attn_metadata 下；一份 forward 有"整批"和
+    "尾段"两个 DSV4Metadata，所以最多同时存在 2 个本类实例。
+    """
+
     page_size: int
+    # page_table: (行数, 最多页数) int32 —— "逻辑页序号 → 物理页号"的查找表。
+    #
+    #   ★ 一行【不是】"这个 token 在哪一页"，而是【该行所属请求】的页号序列：
+    #       第 j 列 = 这个请求第 j 页在池里的页号
+    #     （"token 自己在一个 slot / 一页里"由 positions_casual 与 *_out_loc 表达）
+    #
+    #   ★ 怎么来的（build_page_table_positions）：
+    #       req_to_token[req, ::page_size]     每页取一个代表（页内 slot 连续）
+    #       ... // page_size                   slot → 页号
+    #     列数 = max_seq_len // page_size；同请求的所有 token 行内容相同，
+    #     做成"每 token 行"只是让 kernel 用 row=program_id 直接取。
+    #     实际只用到前 ceil(seq_lens_casual[i] / page_size) 列。
+    #
+    #   ★ 谁在读它（V4.1 prefill）：只被 indexer 侧使用 ——
+    #       · dsv4/indexer.py 的 topk_transform_paged：把"第几个压缩块"
+    #         换算成物理 slot（写进 c1/c2_sparse_page_indices）
+    #       · init_forward_metadata_indexer：expand 成 64-slot 粒度索引页表
+    #     主稀疏注意力 kernel 不读它（它读 indexer 产出的 sparse_page_indices）。
     page_table: torch.Tensor
     raw_out_loc: torch.Tensor
     cuda_int32_kwargs: dict
 
+    # seq_lens_casual / positions_casual: (行数,) —— 每元素 = 一个 token
+    #   seq_lens_casual[i] : 第 i 行的因果长度（可读多远）
+    #   positions_casual[i]: 第 i 行的绝对位置（= seq_lens_casual[i] - 1）
     seq_lens_casual: torch.Tensor
     positions_casual: torch.Tensor
 
@@ -1060,8 +1118,22 @@ class DSV4AttnMetadata:
                 )
             )
 
+    # ------------------------------------------------------------------
+    # CP 重排的三张字段表（apply_cp_reindex 的唯一依据）
+    #
+    # 判定标准只有一条：这个字段是"按 token 行"还是"按全局地址"？
+    #   按 token 行 → 必须跟着行集合切片
+    #   按全局地址 → 一行都不能动
+    # ------------------------------------------------------------------
     # Cache-write locations stay in global logical order and are intentionally
     # excluded from CP reindexing.
+    # 【必切·读侧】每 token 一行，全部是"这一行该读什么、从哪读"：
+    #   seq_lens_casual   该 token 的因果长度（决定能看多远）
+    #   positions_casual  该 token 的绝对位置（RoPE / 窗口计算用）
+    #   swa_page_indices  SWA 窗口的起始位置索引
+    #   swa_topk_lengths  SWA 窗口实际长度（≤ SWA_WINDOW）
+    #   page_table        该 token 所属请求的 KV 页号列表（paged attention 的寻址表）
+    # 这些字段若不同步切，kernel 会拿别的 rank 的行去读 KV → 读到错请求的页。
     _CP_REINDEX_FIELDS = [
         "seq_lens_casual",
         "positions_casual",
@@ -1069,6 +1141,11 @@ class DSV4AttnMetadata:
         "swa_topk_lengths",
         "page_table",
     ]
+    # 【可切·读侧】同样是 per-token，但只在模型存在对应压缩比时才有值：
+    #   c4_*    → V4 Pro 的 C4 家族（V4.1 没有，恒为 None）
+    #   c128_*  → V4 Pro 的 C128 家族（V4.1 没有，恒为 None）
+    #   c1_* / c2_* → V4.1 Flash 的低压缩比家族（ratio 1 / 2）
+    # 因为 None 是合法的，apply_cp_reindex 允许这些字段缺失并跳过。
     # Same treatment, None for models without that compress ratio.
     _CP_REINDEX_OPTIONAL_FIELDS = [
         "c4_topk_lengths_raw",
@@ -1078,6 +1155,15 @@ class DSV4AttnMetadata:
         "c1_topk_lengths_clamp1",
         "c2_topk_lengths_clamp1",
     ]
+    # 【不切·写侧】这些不是"读哪里"，而是"写到哪里"——池里的全局 slot 地址：
+    #   raw_out_loc        本批 token 的原始写入位置
+    #   swa_out_cache_loc  SWA 空间的写入位置
+    #   c4/c128/c1/c2_out_loc  各压缩家族的写入位置
+    #
+    # 为什么不能切：压缩器要按【全局 token 顺序】把整段压缩状态写出来，
+    # 每个 CP rank 各写一份完整副本（所以 CP 本身并不省 KV）。
+    # 一旦按 rank 切了这些落点，写入位置就与 token 的真实顺序脱钩。
+    # apply_cp_reindex 对它们只做一件事：断言行数仍等于全局 token 数。
     _CP_GLOBAL_FIELDS = [
         "raw_out_loc",
         "swa_out_cache_loc",
@@ -1092,21 +1178,79 @@ class DSV4AttnMetadata:
         num_tokens: Optional[int] = None,
         local_index: Optional[torch.Tensor] = None,
     ) -> None:
+        # ==================================================================
+        # apply_cp_reindex —— 把"整批视角"的注意力元数据就地改造成"本 rank 视角"
+        #
+        # 【为什么需要】
+        #   这份元数据是进模型之前由 runner 的 init_forward_metadata() 按【整批未切分】
+        #   的 token 行构造的（page_table / seq_lens_casual / swa_* 都是每 token 一行）。
+        #   prefill CP 按 t % cp_size 把 token 分给各 rank 之后，本 rank 只处理 1/cp_size
+        #   的行，这些 per-token 字段必须同步切掉；否则 kernel 仍按 N 行去读，读到的
+        #   是别的 rank 该负责的行 —— 页表是"该 token 所属请求"的属性，行错=请求错。
+        #
+        # 【两组字段、两种待遇】
+        #   读侧（per-token）：_CP_REINDEX_FIELDS + _CP_REINDEX_OPTIONAL_FIELDS
+        #       按 idx 切片，切完必须恰好 N/cp_size 行。
+        #   写侧（全局落点）：_CP_GLOBAL_FIELDS
+        #       不切，只断言仍是 N 行 —— 压缩器要按全局 token 顺序写整段压缩状态
+        #       （每个 rank 各写一份完整副本，这是"CP 不省 KV"在元数据层面的体现）。
+        #
+        # 【两个调用点，对应两种 CP 实现】
+        #   ① init_forward_metadata_prefill 的 cp_active 分支：策略 CP 或显式传入
+        #      cp_metadata（含尾段布局）时用，行集合由 local_index 精确给出。
+        #   ② ForCausalLM.forward 的块 B：legacy HCU round-robin。元数据晚于
+        #      init_forward_metadata 生成（attn_cp_metadata 在块 B 才创建），
+        #      所以在这里事后重排，行集合用等步长 slice 推导。
+        #
+        # 【不变量】
+        #   · 调用后：每个读侧字段恰好 N/cp_size 行；每个写侧字段仍是 N 行
+        #   · 不做设备同步、不发起集合通信；只有 .contiguous() 可能触发一次拷贝
+        # ==================================================================
         cp_rank = get_parallel().attn_cp_rank
         cp_size = get_parallel().attn_cp_size
+        # 【1】切之前的全局行数。
+        #   用 seq_lens_casual 的行数而不是 forward_batch 的 token 数：它是 per-token
+        #   字段，行数就代表这份元数据"认"的行数（含执行 padding）。
+        #   后面的整除断言、期望行数都以它为准。
+        #
+        #   ★ shape[0] 是什么：张量的 .shape 是一个元组，shape[0] 就是【第 0 维】
+        #     （行数）：
+        #         t = torch.zeros(3000)          → t.shape == (3000,)
+        #                                          t.shape[0] == 3000   ← 行数
+        #         p = torch.zeros(3000, 12)      → p.shape == (3000, 12)
+        #                                          p.shape[0] == 3000   ← 行数
+        #                                          p.shape[1] == 12     ← 每行 12 个元素
+        #     本例 seq_lens_casual 是一维、每 token 一个数，所以 shape[0] 就是 token 行数。
+        #     不要和 numel() 混：numel() 是所有元素总数（3000×12 = 36000）。
         pre_global_len = self.seq_lens_casual.shape[0]
+        # 【2a】显式行号分支：调用方给一个 Tensor，里面是本 rank 要保留的行下标。
+        #   用于"行集合不是等步长"的场景，例如尾段 CP 布局（每请求尾行数不同、
+        #   还带各自的 padding），此时无法用 t % cp_size 推导。
         if local_index is not None:
+            # 显式行号（非等步长的行集合，例如尾段 CP 布局由调用方算好）
             idx = local_index
             expected_local_len = local_index.shape[0]
         else:
+            # 等步长 round-robin：slice(start, stop, step) 等价于 [start:stop:step]，
+            # 这里即 [cp_rank::cp_size]，取第 cp_rank, cp_rank+cp_size, ... 行。
+            # 与归属规则一致：token t 归 rank t % cp_size。
+            # 用 slice 而不是直接写 val[cp_rank::cp_size]，是为了让两个分支共用
+            # 同一个 idx 变量（slice 和 Tensor 都能用于 val[idx]）。
             idx = slice(cp_rank, None, cp_size)
             assert pre_global_len % cp_size == 0, (
                 f"apply_cp_reindex: global token count {pre_global_len} is not divisible by cp_size={cp_size}. "
                 "CP round-robin requires padding to ensure divisibility."
             )
             expected_local_len = pre_global_len // cp_size
+        # 【3】num_tokens 是"全局 token 数"，只服务于下面的写侧校验。
+        #   默认取 pre_global_len；上层可显式传（例如 BCG 回放时传 num_write_tokens，
+        #   用的是 captured out_loc 的长度而不是实时行数）。
         if num_tokens is None:
             num_tokens = pre_global_len
+        # 【4】读侧字段：逐个切片（就地 setattr，函数返回后元数据已变成本 rank 视角）。
+        #   · None 只允许出现在 optional 字段 —— V4.1 没有 c4/c128，那些字段本就是 None
+        #   · .contiguous() 让切完的结果是连续张量，kernel 可直接按行寻址
+        #   · 切完断言行数 == N/cp_size，能抓出"把非 per-token 字段误列进本表"这类错误
         for field_name in self._CP_REINDEX_FIELDS + self._CP_REINDEX_OPTIONAL_FIELDS:
             val = getattr(self, field_name, None)
             if val is None:
@@ -1123,6 +1267,10 @@ class DSV4AttnMetadata:
                 f"apply_cp_reindex post-condition: {field_name}.shape[0]={val.shape[0]} "
                 f"!= expected_local_len={expected_local_len} (cp_size={cp_size})"
             )
+        # 【5】写侧字段：不切，只校验行数仍是全局值。
+        #   如果这里被切片了（行数 != num_tokens），说明该字段被误放进
+        #   _CP_REINDEX_FIELDS；后果是压缩器写入位置错乱、C1/C2 整段状态错位。
+        #   这些字段是"写到池里的哪个 slot"，天然属于全局地址空间，不属于某个 rank。
         for field_name in self._CP_GLOBAL_FIELDS:
             val = getattr(self, field_name, None)
             if val is None:
@@ -1133,6 +1281,30 @@ class DSV4AttnMetadata:
             )
 
     def init_flashmla_related(self, is_prefill: bool = False, low_ratio_buffers=None):
+        """重建"稀疏 prefill"的工作区与调度元数据（派生缓冲区）。
+
+        【解决的问题】
+        V4.1 prefill 不做 dense attention。每层先由 indexer 给每个 query token 选
+        top-k（k = index_topk，512 或 1024），把选中的压缩页与该请求自己的 SWA
+        窗口反量化汇聚到一块紧凑 bf16 workspace ((total_rows, 512))，再在这块
+        workspace 上跑 flash_mla_sparse_fwd。所以要有一份"每行看哪 512 个位置"
+        的清单，以及 FlashMLA 的 SM 调度方案 —— 本函数负责把它们建出来/重建出来。
+
+        【建的是什么】
+          sparse_topk_lengths   每行有效长度（clamp 到 index_topk）
+          sparse_page_indices   (rows, index_topk) int32，合并索引：
+                                [压缩区 top-k | SWA 窗口 | -1 填充]，
+                                末维按 PAGE_INDEX_ALIGNED_SIZE(64) 对齐，
+                                因为 flash_mla_sparse_fwd 要求 topk % B_TOPK == 0
+          sparse_raw_indices    同形状中转缓冲，仅 prefill 需要
+                                （decode 的索引可由 page table 直接算，无需 combine）
+          *_flashmla_metadata   flash_mla.get_mla_metadata()，按长度/行数算出的调度
+
+        【为什么叫派生 / 为什么必须在 apply_cp_reindex 之后】
+          这些张量的第 0 维 = 行数，内容由 topk_lengths / page_table / seq_lens
+          推导而来，不是独立数据。CP 切片后行数变成 N/cp_size，若在切片前调用，
+          就会按整批 N 行分配：内存浪费 cp_size 倍，且 FlashMLA 调度按错的行数算。
+        """
         assert self.index_topk in (512, 1024), (
             f"unexpected index_topk={self.index_topk}; "
             "supported: 512 (small) or 1024 (large)"
@@ -1194,8 +1366,123 @@ class DSV4AttnMetadata:
 
 
 class LateLayerTail(msgspec.Struct, frozen=True):
-    """Rows the layers after the last kv_source layer run over under decoder SWA
-    bounded replay: the last tail tokens of each request in the extend."""
+    """晚层行描述：decoder SWA bounded replay 下，最后 kv_source 层之后的层只跑这些行。
+
+    每个请求贡献【本 chunk】最后 min(SWA_WINDOW, extend_len) 行；extend_len 是本
+    chunk 的长度，**不是**"剩余未算长度"。所以：
+      · 已到序列尾的请求：这段就是 decode 第一步要读的窗口（必要）；
+      · 本 chunk 之后仍有 ≥128 token 的请求：这段是"chunk 尾"，会被下一个 chunk
+        覆盖（白算但无害——见 §12.10 / 候选 4）。
+
+    ★ 一个对象 = 一个批（不是一请求一份，也不是一 token 一个）
+      (1) 批级          pad_rows / cp_metadata / contiguous_start
+      (2) 每请求        extend_seq_lens(_cpu)     长度 = num_reqs
+      (3) 每行          token_indices / positions / swa_out_cache_loc / req_global /
+                        pos_global / global_token_indices
+
+    ★★ 行维字段有【两套坐标系】，这是本类最容易读错的地方
+      非 CP：token_indices / positions / swa_out_cache_loc 长度都是 Σ尾长，一致。
+      CP  ：token_indices / positions 变成 rank-local（max_local，positions 补 0）；
+            swa_out_cache_loc 仍是 Σ尾长，不缩短。
+      ⇒ rows()/real_rows() 只适用于 token_indices 那一套；
+        swa_out_cache_loc 由尾段自己的 core_attn_metadata 直接消费，别用 rows() 索引。
+      （每个字段的完整语义见下面的"字段逐个说明"。）
+
+    ★ 字段逐个说明（按长度分组）
+      —— 每请求（长度 = num_reqs）——
+      extend_seq_lens(_cpu)  该请求的尾长 = min(SWA_WINDOW, extend_len)。
+                             全局语义，CP 下不变。
+      local_lens(_cpu)       【本 rank】在该请求的尾段里分到几行：
+                             尾行号 % cp_size == 本 rank 的那些行。
+                             Σ_r local_lens_cpu == counts[cp_rank]。
+                             用途：尾段 CP 的 all_gather split 尺寸 + 行序还原。
+
+      —— 每行 · 整批坐标（长度 = Σ尾长）——
+      swa_out_cache_loc      SWA 池的写入 slot（full→swa 翻译后；request_window
+                             模式下是请求私有环形缓冲的行号）。
+                             ★ 始终整批长度、CP 不缩短 → 不要用 rows() 索引它。
+      global_token_indices   每行在【原 extend】里的批内行号。
+                             用途：DSpark 注入按全局 extend 索引取行；传
+                             rank-local 行号会取到别的请求的行。
+      req_global             每行属于哪个请求（req_pool_indices 按尾长展开）。
+      pos_global             每行的绝对位置（压缩器施加 RoPE 用）。
+
+      —— 每行 · rank-local 坐标 ——
+      token_indices          非 CP：批内行号（Σ尾长）；CP：本 rank 局部行号
+                             （counts[cp_rank]，不补零）。
+      positions              非 CP：绝对位置（Σ尾长）；CP：本 rank 行位置
+                             （max_local，尾部补 0；pad 行不会被任何 query 读到）。
+
+      —— 批级 ——
+      pad_rows               本 rank 还缺几行 = max_local - counts[cp_rank]；
+                             rows() 据此在末尾补 0 行。非 CP 恒 0。
+      cp_metadata            尾段自己的 InterleaveContextParallelMetadata：
+                               per_rank_actual_token   [max_local]*cp_size（通信块大小）
+                               per_rank_logical_token  counts（真实行数，MoE 计数用）
+                               gather_index            第 i 行 → 收工后第 r 块第 k 格
+                             enter_late_layer_tail 会把它换进
+                             forward_batch.attn_cp_metadata，使晚段 all-gather 用尾段布局。
+      contiguous_start       仅"单请求且非 CP"非 None：尾行就是 extend 最后 n 行，
+                             _tail_rows 直接切片（view）。
+
+      ★ 一个完整例子（把上面所有字段都摆出来）
+        批里 2 个请求：extend = [1000, 50]，SWA_WINDOW = 128，cp_size = 8
+        尾长 = [128, 50]，Σ尾长 = 178
+
+        【非 CP】
+          extend_seq_lens      [128, 50]
+          token_indices        [872..999, 1000..1049]      ← 批内 extend 行号
+          positions            [872..999, 0..49]           ← 各自序列内的绝对位置
+          swa_out_cache_loc    [s0 .. s177]                ← 178 个 SWA slot
+          global_token_indices 同 token_indices（此模式两者相同）
+          req_global           [0]*128 + [1]*50
+          pos_global           [872..999, 0..49]
+          pad_rows = 0      contiguous_start = None（不是单请求）
+
+        【CP，以 rank2 为例】
+          counts               = bincount(尾行号 % 8)
+                               = [23,23,22,22,22,22,22,22]
+          max_local            = 23
+          local_lens_cpu       = [16, 6]
+                                 · 请求0 的 128 行里，v%8==2 的有 16 行
+                                 · 请求1 的 50 行（v=128..177）里有 6 行
+          counts[rank2]        = 22 → pad_rows = 23 - 22 = 1
+          token_indices        = 本 rank 的局部 extend 行号（22 个，【不补零】）
+          positions            = 对应绝对位置，22 个，尾部补 1 个 0 → 长 23
+          swa_out_cache_loc    = 178 个（★ 整批长度，CP 不缩短）
+          global_token_indices = [872..999, 1000..1049]（★ 也是整批）
+          req_global / pos_global = 178 个（★ 整批）
+          cp_metadata.per_rank_actual_token  = [23]*8            （通信块大小）
+          cp_metadata.per_rank_logical_token = [23,23,22,22,22,22,22,22]（真实行数）
+
+      ★ 四个"每请求 / 每 rank"量的关系（最容易混）
+        extend_seq_lens_cpu[r]  该请求的尾长（128 或更小的 extend_len）
+        local_lens_cpu[r]       本 rank 在该请求里的尾行数
+        counts[rank]            = Σ_r local_lens_cpu[r]（本 rank 真实行数）
+        pad_rows                = max(counts) - counts[rank]
+        例：尾长 [128, 50]、cp=8
+            rank2.local_lens_cpu = [16, 6]   （Σ=22=counts[2]）
+            extend_seq_lens_cpu  = [128, 50] （全局语义，不随 rank 变）
+
+    ★ rows() vs real_rows()
+        real_rows(t) = 按 token_indices gather，或 contiguous_start 时切片 → 真实尾行
+        rows(t)      = real_rows + 追加 pad_rows 行 0（CP 集合通信要求各 rank 等长）
+      要"真实行"用 real_rows；要为集合通信准备等长张量用 rows。
+
+    ★ 长度关系（三组，不能互相索引）
+        len(extend_seq_lens) = num_reqs
+        len(token_indices)   = Σ尾长（非 CP）/ max_local（CP）
+        两者只能通过 cumsum / repeat_interleave 互相推导。
+
+    例（非 CP）：extend = [1000, 200, 50]，SWA_WINDOW = 128
+        extend_seq_lens = [128, 128, 50]                        长度 3
+        token_indices   = [872..999, 1072..1199, 1200..1249]     长度 306
+        注意第二个请求的 72..199 要加上"前一个请求的 200 行"才是批内行号。
+
+    ★ contiguous_start
+      仅"单请求且非 CP"时非 None：此时尾行就是 extend 的最后 n 行，_tail_rows 可以
+      直接切片（view）；CP 下恒 None（行号形如 [r, r+cp, ...]，不连续）。
+    """
 
     token_indices: torch.Tensor
     positions: torch.Tensor
@@ -1256,6 +1543,77 @@ class _LowRatioDenseMetadata:
 
 @dataclass
 class DSV4Metadata:
+    # ==================================================================
+    # 一次 forward 的"注意力契约总包"。先说层次，再说各部分分工。
+    #
+    # 【对象树】AttnBackend 每个 worker 一个实例，上挂两份本类对象：
+    #
+    #   AttnBackend
+    #    ├─ forward_metadata : DSV4Metadata            ← 整批（runner 里 ① 建）
+    #    │    ├─ core_attn_metadata : DSV4AttnMetadata   1 个对象（无 per-token 实例）
+    #    │    │     page_table             (N, 页数)  每行 = 该 token "要读的全部页"
+    #    │    │                                         （= 所属请求的序列页号表，
+    #    │    │                                          同请求的 token 行内容相同）
+    #    │    │     seq_lens_casual        (N,)       每元素 = 一个 token
+    #    │    │     positions_casual       (N,)
+    #    │    │     swa_page_indices       (N, 64)    每行 = 一个 token
+    #    │    │     swa_topk_lengths       (N,)
+    #    │    │     *_out_loc              (N,)       每元素 = 一个 token
+    #    │    │     c{1,2}_sparse_*        行 = 本批 token
+    #    │    │     c{*}_flashmla_metadata / request_window_layout   不是 per-token
+    #    │    ├─ indexer_metadata : PagedIndexerMetadata  1 个对象
+    #    │    │     page_table             (R, …)     每行 = 一个【压缩块】
+    #    │    │     compressed_seq_lens    (bs,)      每元素 = 一个【请求】
+    #    │    ├─ c1_indexer_metadata / c2_indexer_metadata    同上（V4.1）
+    #    │    ├─ c4_compress_metadata / c128_compress_metadata  V4 Pro 压缩器状态
+    #    │    ├─ low_ratio_req_indices / low_ratio_pos_i64 / low_ratio_query_lens  (N,)
+    #    │    ├─ low_ratio_dense_metadata : Dict[ratio, _LowRatioDenseMetadata]
+    #    │    ├─ q_pad_buffer / candidate_metadata / sparse_prefill_cache
+    #    │    └─ late_layer_tail : LateLayerTail              通常为 None
+    #    └─ tail_forward_metadata : DSV4Metadata       ← 尾段（② 建，③ 可能覆盖）
+    #         └─ late_layer_tail 非 None；其余同构，只是 N 换成尾行数
+    #
+    #   另一棵独立的树（不在本类里）：
+    #     ForwardBatch.attn_cp_metadata : ContextParallelMetadata
+    #                                    | InterleaveContextParallelMetadata
+    #     它描述"token 怎么分给各 rank"，与"怎么读 KV"是两件事，所以分开挂。
+    #
+    # 【两个正交维度】定位任何字段都靠这两维：
+    #     维度 A 用哪一份对象：整批 / 尾段             → forward_metadata vs tail_forward_metadata
+    #     维度 B 字段按什么数：每 token / 每压缩块 / 每请求 → 决定张量第 0 维是什么
+    #   例：A=整批 + B=每压缩块 → indexer_metadata.page_table，CP 之后只能"重建"不能切片。
+    #
+    # 【内部两类元数据的分工】
+    # ① core_attn_metadata（DSV4AttnMetadata）—— "每个 token 行怎么读 KV"
+    #      按【本 rank 的 token 行】组织（1 个实例 + 每字段一张表，非每 token 一对象）：
+    #        page_table        每行 = 该 token 所属请求的 KV 页号列表
+    #                          （= req_to_token[req, ::page_size] // page_size）
+    #        seq_lens_casual   每行的因果长度（该 token 在序列里的位置+1）
+    #        positions_casual  每行的绝对位置
+    #        swa_page_indices / swa_topk_lengths
+    #                          SWA 窗口要读哪些位置、窗口多长
+    #        *_out_loc         写 KV 的落点（★ 保持全局顺序，供压缩器整段写）
+    #        c1/c2/c4_sparse_* 稀疏 prefill 的 top-k 页索引缓存
+    #      → 注意力主 kernel 只读这一份。
+    #
+    # ② indexer_metadata（PagedIndexerMetadata）—— "打分要看哪些页"
+    #      描述 indexer（top-k 检索）的输入，粒度是【压缩域】：
+    #        page_table        压缩后的页表；ratio 1/2 时由 core.page_table
+    #                          经 expand_index_page_table 按 64-slot 粒度重排
+    #        compressed_seq_lens  压缩域长度（≈ceil(seq/ratio)，按请求算）
+    #        compress_ratio / rows_per_chunk / topk_metadata  打分与调度计划
+    #      → 只被 indexer 打分与 top-k 选块使用。
+    #
+    # 两者的关系：indexer 元数据是从 core 元数据【推导】出来的，不是切出来的。
+    # 所以 CP 重排时，core 的 per-token 字段可以直接按行切片（apply_cp_reindex），
+    # 而 indexer 元数据必须用 init_forward_metadata_indexer 重新构造
+    # （展开后的页号、按请求的压缩长度都随行集合变化）。
+    #
+    # 注：V4.1 的 present_ratios=(1,2) → has_c4=False → 本类里的
+    # indexer_metadata / c4_compress_metadata / c128_compress_metadata 全为
+    # None；V4.1 的低压缩比 indexer 元数据走 c1/c2_indexer_metadata
+    # （且只在 decode 与 prefill 图捕获时存在）。
+    # ==================================================================
     core_attn_metadata: DSV4AttnMetadata
     indexer_metadata: Optional[PagedIndexerMetadata]
 
@@ -1512,6 +1870,17 @@ class DeepseekV4AttnBackend(
             get_exec().features.enable_decoder_swa_bounded_replay
         )
         # The model switches onto this metadata in enter_late_layer_tail.
+        #
+        # 【tail_forward_metadata 的生命周期】三个赋值点，别只看到 None 就以为它一直是空：
+        #   ① 这里：初始化为 None（进程级默认"没有尾段"）
+        #   ② init_forward_metadata()：每个 forward 前重建一次，三条件不满足则置 None
+        #        enable_decoder_swa_bounded_replay
+        #        and forward_mode.is_extend_without_speculative()
+        #        and not skip_late_layers
+        #   ③ convert_late_layer_tail_to_hcu_cp()：CP 切分之后用 legacy_cp=True
+        #        重建一次并【整体替换】（块 B ④ 调用）
+        # 运行期 enter_late_layer_tail() 只是把 self.forward_metadata 切成它
+        # （exit 时还原 forward_metadata），不会把它置空；下一次 forward 由 ② 覆盖。
         self.tail_forward_metadata: Optional[DSV4Metadata] = None
         # Per forward: the model stops at the last kv_source layer (see
         # _skips_late_layers), and no tail metadata is built.
@@ -1703,6 +2072,35 @@ class DeepseekV4AttnBackend(
             online_state_slot_offset=online_c128_state_slot_offset,
         )
 
+    # ==================================================================
+    # init_forward_metadata_indexer —— 把 core 元数据翻译成"indexer 打分视角"
+    #
+    # 【解决的问题】
+    #   core 元数据是"每 token 行 + 全精度页号"，而 indexer 打分要的是
+    #   "压缩域的块表 + 压缩长度"：它按压缩比 r 把 r 个 token 当一个条目，
+    #   indexer-K 池还可能按更小的粒度分页。两者粒度不同，不能直接复用，
+    #   这里做一次转换，产出 PagedIndexerMetadata。
+    #
+    # 【三种 ratio 的差异】
+    #   · ratio 4（V4 Pro / DeepSeek V4）：压缩长度直接取 c4_topk_lengths_raw，
+    #     压缩页大小 = page_size // 4。
+    #   · ratio 1 / 2（V4.1 Flash）：压缩长度取 c1/c2_topk_lengths_clamp1；
+    #     ★ indexer-K 池按 64 slot 分页（get_index_k_page_size），比
+    #     page_size // ratio 更碎，所以页表必须经 expand_index_page_table
+    #     把"一个 full page"展开成"若干个 64-slot 块"。
+    #   · 其它比例直接报错（当前没有实现）。
+    #
+    # 【三个使用场景 —— 决定了它什么时候被调用】
+    #   ① decode：init_forward_metadata 里对 c1 / c2 各建一次（每个 step 一次）。
+    #   ② prefill + 图捕获：走 _low_ratio_prefill_indexer_metadata，额外截断
+    #      num_pages（_prefill_graph_max_seq_len）并带 row_chunk 保证图形状稳定。
+    #   ③ prefill 非图捕获：★ 不构造。V4.1 走 dense candidate 路径
+    #      （_low_ratio_index_topk_dense），直接用 core 的 page_table 与
+    #      sparse_page_indices / sparse_raw_indices，不需要这份压缩域块表。
+    #   这也是为什么 V4.1 在 prefill 上看到 indexer_metadata 恒为 None：
+    #   init_forward_metadata_prefill 里那份 ratio-4 的 indexer_metadata 由
+    #   has_c4 决定，而 V4.1 的 present_ratios 是 {1,2}，has_c4 为 False。
+    # ==================================================================
     def init_forward_metadata_indexer(
         self,
         core_attn_metadata: DSV4AttnMetadata,
@@ -1711,10 +2109,19 @@ class DeepseekV4AttnBackend(
         use_prefill_cuda_graph: bool = False,
         rows_per_request: int = 1,
     ):
+        # 起点是 core 的页表（每行=该 token 所属请求的 full-page 列表）。
+        # ratio 4 时它就是最终块表；ratio 1/2 时下面要按 indexer-K 的页大小重排。
         page_table = core_attn_metadata.page_table
         index_page_size = 0
         if compress_ratio == 4:
             c_seq_lens = core_attn_metadata.c4_topk_lengths_raw
+        # 【V4.1 走这里】ratio 1/2 分支。
+        #   c_seq_lens 用 clamp1 版本：每请求"已完成压缩组的个数"（clamp 到下限 1），
+        #   这是 indexer 能打分的压缩位置上限。
+        #   紧接着的 expand_index_page_table 把 full-page 页号乘上 blocks_per_page 再
+        #   补偏移，等价于：kernel 读第 j 个压缩 slot 时，用
+        #   page_table[b, j // index_page_size] * index_page_size + j % index_page_size
+        #   去寻址 —— 展开后这个式子的结果正好是该位置在 c1/c2 index-K 池里的 slot。
         elif compress_ratio in (1, 2):
             c_seq_lens = (
                 core_attn_metadata.c1_topk_lengths_clamp1
@@ -1734,6 +2141,12 @@ class DeepseekV4AttnBackend(
             )
         else:
             raise ValueError(f"Unsupported indexer {compress_ratio = }")
+        # 打包成 PagedIndexerMetadata。三个字段值得注意：
+        #   · compressed_page_size：ratio 4 是 page_size//4；V4.1 是 indexer-K 的 64
+        #   · use_topk_v2：HCU 恒 False（dsa_topk_backend 写明 "topk_v2 has no HCU
+        #     kernel"），所以 HCU 永远走 paged transform，不会走 v2 的按行路由计划
+        #   · force_deep_gemm_metadata：SM120 的 FP4 kernel 用 split_kv=128，
+        #     而通用 JIT 规划器按 256 编码，需要强制改规划
         return PagedIndexerMetadata(
             page_size=self.page_size,
             compressed_page_size=index_page_size or self.page_size // compress_ratio,
@@ -1787,6 +2200,72 @@ class DeepseekV4AttnBackend(
         cp_metadata: Optional[InterleaveContextParallelMetadata] = None,
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> DSV4Metadata:
+        # ==================================================================
+        # init_forward_metadata_prefill —— 一次 prefill 的"注意力契约"
+        #
+        # 产出 DSV4Metadata，之后整个层循环都读它。要点：
+        #   ① padded_num_tokens：含 CP / 执行 padding 的物理行数
+        #        → 决定后续所有 buffer 的形状，KV 写入按它算
+        #   ② num_write_tokens：压缩器"写全局状态"的行数
+        #        → BCG 回放时用 captured out_cache_loc 长度，而不是实时行数
+        #   ③ expand_prefill_casually：把每请求长度展开成
+        #        "每个 token 的 seq_len / req_idx"（causal 展开）
+        #   ④ make_core_attn_metadata：page table、SWA 窗口元数据、indexer 需求
+        #   ⑤ 若开了 decoder bounded replay：额外产 late_layer_tail
+        #        （只含每请求最后 SWA_WINDOW 行的子批，见 _build_late_layer_tail_metadata）
+        #
+        # 与三个机制的接口：
+        #   · CP     ：cp_active / cp_metadata 决定 padding 与行归属
+        #   · LayerSplit：不在这里，LS 只改 KV 池的 buffer 布局；
+        #                 但 LS 要求 forward_batch 传进来以构造 CP 尾段布局
+        #   · DSpark ：dspark_block_size / dspark_swa_buffers 参与元数据
+        # ==================================================================
+        # 【块 1】padded_num_tokens = 这份元数据缓冲要建多少行。
+        #   它决定了后面 expand_prefill_casually / make_core_attn_metadata
+        #   建出来的表的长度，也就是 apply_cp_reindex 切片【之前】的长度。
+        #
+        #   三种情形，取法不同：
+        #
+        #   ① 非 CP（HCU 的 legacy round-robin 在这里也走这条：init 阶段
+        #      is_cp_active() 恒为 False）
+        #         = out_cache_loc.shape[0] = 本批【全部】query 行（未切分）
+        #         之后在 ForCausalLM 块 B 里用 apply_cp_reindex() 按步长切 1/8
+        #
+        #   ② 策略 CP（CUDA，is_cp_active 为真）
+        #         = sum(per_rank_actual_token) = 各 rank 真实 token 数之和
+        #           = 全局 token 数（各 rank 正好把 token 分完，不重复不遗漏）
+        #
+        #   ③ 尾段路径（显式传 cp_metadata，见 _build_late_layer_tail_metadata）
+        #         = sum(per_rank_actual_token) = cp_size × max_local
+        #           注意这里每 rank 报的是【补齐后】的行数（含私有空白行），
+        #           所以比真实行数多 Σpad。例：total=165、max_local=21、cp=8
+        #           → 8×21 = 168（165 真 + 3 空）
+        #
+        #   为什么 CP 下不能直接用本 rank 的 out_cache_loc 长度？
+        #     因为这时表是先按"全局/打包空间"建好、再切给本 rank 的：
+        #     尾段的 local_index 会引用到 [0, cp_size*max_local) 里的编号，
+        #     缓冲若按本 rank 的行数（21）建，索引立刻越界。
+        #
+        # ★ HCU 上到底会不会进下面那个 if？—— 只有一处会进。
+        #   判据是 cp_active = (cp_metadata 显式传入) or is_cp_active(forward_batch)，
+        #   而 is_cp_active() 在 HCU 上恒为 False（enable_cp_v2() 对 HCU 返回 False），
+        #   所以 HCU 只能靠"显式传 cp_metadata"进入。逐个调用点看：
+        #
+        #     调用点                                    传 cp_metadata  HCU 上 cp_active
+        #     ─────────────────────────────────────────────────────────────────────
+        #     _build_forward_metadata（主 prefill）        否            False
+        #        → padded = out_cache_loc 长度（整批行）
+        #        → 切分在稍后的 ForCausalLM 块 B 里由 apply_cp_reindex 完成
+        #     _build_late_layer_tail_metadata 第 1 次      否            False
+        #        （runner 阶段，legacy_cp=False → cp_tail=None）
+        #        → padded = 尾行数（本例 165）
+        #     _build_late_layer_tail_metadata 第 2 次      是            True ★
+        #        （convert_late_layer_tail_to_hcu_cp，legacy_cp=True）
+        #        → padded = cp_size × max_local（本例 168 = 165 + 3 空）
+        #     DSpark draft block 元数据                    否            False
+        #
+        #   也就是说：HCU 的**主 prefill 不走这里**，但**尾段转换那一次会走**，
+        #   这正是下面这句英文注释的意思。
         padded_num_tokens = out_cache_loc.shape[0]
         # An explicit layout (decoder SWA tail) is CP too: HCU's legacy prefill CP
         # never reports is_cp_active.
@@ -1794,11 +2273,16 @@ class DeepseekV4AttnBackend(
             forward_batch is not None and is_cp_active(forward_batch)
         )
         if cp_active:
+            # 只有"策略 CP"这条会用到 forward_batch 兜底（cp_metadata 为 None
+            # 但 is_cp_active 为真）；HCU 永远从上面显式拿到 cp_metadata。
             if cp_metadata is None:
                 cp_metadata = forward_batch.attn_cp_metadata
             assert cp_metadata is not None
             padded_num_tokens = sum(cp_metadata.per_rank_actual_token)
         # Execution padding also applies when a short HCU batch cannot use CP.
+        # 【块 2】把尾段的窗口下界（swa_replay_start）补齐到 padded 长度。
+        #   bounded replay 只给"尾行"算下界，物理 padding 行没有值；
+        #   补齐后 kernel 才能按统一形状索引。
         if (
             swa_replay_start is not None
             and swa_replay_start.shape[0] < padded_num_tokens
@@ -1810,6 +2294,9 @@ class DeepseekV4AttnBackend(
 
         # BCG replay restores the captured out_cache_loc length, so the global
         # (compressor write) fields must be sized by it rather than the live rows.
+        # 【块 3】压缩器"写全局状态"的行数。
+        #   图捕获时用 captured out_cache_loc 的长度而不是实时行数，
+        #   否则回放时写入范围会与捕获时不一致。
         num_write_tokens = (
             out_cache_loc.shape[0] if use_prefill_cuda_graph else num_tokens
         )
@@ -1824,6 +2311,9 @@ class DeepseekV4AttnBackend(
             extend_seq_lens_tensor=extend_seq_lens,
             extend_start_loc=extend_start_loc,
         )
+        # 【块 4】核心注意力元数据：page table、每 token 的 seq_len / req 索引、
+        #   SWA 窗口元数据。★ 这是"每个 token 该读哪些 KV"的唯一来源，
+        #   后续所有读路径（含 LayerSplit 的选页）都以它为输入。
         core_attn_metadata = self.make_core_attn_metadata(
             req_to_token=self.req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,
@@ -1839,11 +2329,15 @@ class DeepseekV4AttnBackend(
             swa_replay_start=swa_replay_start,
             num_groups=len(extend_seq_lens_cpu),
         )
+        # 【块 5】CP 专属修正：把元数据改成"本 rank 视角"（行数、窗口、
+        #   收集/重排索引）。legacy CP 与策略 CP 的元数据结构不同，这里只做公共部分。
         if cp_active:
             core_attn_metadata.apply_cp_reindex(
                 num_tokens=num_write_tokens, local_index=cp_metadata.local_index
             )
             core_attn_metadata.init_flashmla_related(is_prefill=True)
+        # 【块 6】indexer 元数据：只在需要压缩（need_compress）时构造，
+        #   描述本 chunk 的 indexer 查询行与候选块。V4.1 的 top-k 选页依赖它。
         indexer_metadata = (
             self.init_forward_metadata_indexer(
                 core_attn_metadata,
@@ -1891,6 +2385,8 @@ class DeepseekV4AttnBackend(
                     online_state_slot_offset=online_c128_state_slot_offset,
                 )
 
+        # 【块 7】打包成 DSV4Metadata，交给整个层循环复用。
+        #   之后每层只读这份元数据，不再重算 page table。
         metadata = DSV4Metadata(
             core_attn_metadata,
             indexer_metadata,
@@ -1899,6 +2395,8 @@ class DeepseekV4AttnBackend(
                 create(compress_ratio=128) if self.has_c128 else None
             ),
         )
+        # 【块 8】图捕获路径的额外准备：把 indexer 的 page table 按压缩比展开、
+        #   按固定 chunk 切行，保证图形状在整个捕获期内不变。
         if use_prefill_cuda_graph and self.low_ratio_prefill_graph:
             low = core_attn_metadata.low_ratios
             metadata.c1_indexer_metadata = (
@@ -1963,16 +2461,110 @@ class DeepseekV4AttnBackend(
         init_forward_metadata built the tail over the whole extend. Its split is the
         interleave layout (token t on rank t % cp_size at local row t // cp_size), so
         the tail takes the CP-v2 layout; the HCU all-gather reads its gather_index.
+
+        ==================================================================
+        ★ 为什么"有没有 MoE A2A 后端"决定了这里能不能做（不是保守判断）
+        ==================================================================
+
+        同一个 CP 切分，两种 MoE 形态下"本 rank 手里到底有哪些 token"完全不同，
+        而尾段重建的全部推导都建立在"本 rank 只持有 t % cp_size == rank 的那些行"
+        这个前提上。
+
+        【a2a 存在（DeepEP / EP）】
+          hcu_cp_utils.cp_round_robin_input_ids → input_ids[cp_rank::cp_size]
+          → 本 rank 的 input_ids 与 hidden 等长（都是 N/cp），且行序就是
+            "组内保持原序"。
+          于是尾段可以按 owner_rank = token_indices % cp_size 选行、
+          按 max_local 补 pad，再用 gather_index = owner*max_local + slot
+          把 rank-major 的行映射回全局尾序。
+          （hcu_cp_utils.py 里 all-gather 的注释也写明：
+            "ranks hold uneven, padded shares, so map the rank-major rows
+             straight to global tail order" —— 与这里的 gather_index 配套。）
+
+        【a2a 不存在（TP MoE）】
+          cp_round_robin_input_ids → input_ids.reshape(-1, cp_size).T.flatten()
+          → 拿回来的是【全量 token 的重排】（docstring 写的是
+            "rank0~7: 0,8,16,...,1,9,17,...,2,10,18,..."），不是 rank-local 子集。
+          原因：TP MoE 每个 rank 要算所有 token 的专家分片，注意力段之后要把
+          hidden all-gather 成全量，MoE 才能工作；input_ids 必须按 all-gather
+          后的行序重排才能与之对齐。
+          此时"本 rank 的尾行"不再是一个可独立寻址的集合：
+            · token_indices 里的整批行号无法直接索引这份重排后的数组；
+            · 各 rank 尾行数不等、需要 pad 的前提也不成立。
+          所以正确做法是拒绝，而不是算出一个看似合理但错位的结果。
+
+        【一句补充】
+          在 a2a=none 下，hidden 仍被 cp_split_and_rebuild_data 切成 N/cp，
+          而 input_ids 保持全量 —— 两者长度本身就不一致，说明这条组合不是
+          一条自洽的路径。本函数的 NotImplementedError 拦的正是它。
+
+        ==================================================================
+        【在整个生命周期里的位置】—— 把 tail_forward_metadata 的三处赋值串起来
+        ==================================================================
+
+            __init__
+                tail_forward_metadata = None            （进程级默认：没有尾段）
+                        ↓
+            runner: init_forward_metadata(forward_batch)   ← 每 forward 一次
+                三条件同时成立才建【整批】尾段：
+                  enable_decoder_swa_bounded_replay
+                  and is_extend_without_speculative()
+                  and not skip_late_layers
+                ★ 此刻 CP 还没切分 → 行号是【整批 extend】的行号
+                        ↓
+            模型层 ForCausalLM.forward 的块 B（CP 切分已经判定完）
+                ④ 本函数：用 legacy_cp=True 重建 → 替换成【rank-local】尾段
+                ★ 只有 CP round-robin + 这批真的切了，才有必要走到这里；
+                  非 CP 时 tail 保持 ② 建的那份，本函数不会被调用
+                        ↓
+            层循环（_forward_layers_hc_pre_from_prev）
+                走到 late_layer_start 时 enter_late_layer_tail：
+                    self.forward_metadata      = tail_forward_metadata
+                    forward_batch.attn_cp_metadata = tail.cp_metadata
+                    LayerSplit 池 reset_batch_active_pages()（尾段读的是别的行）
+                        ↓
+                尾段跑完 exit_late_layer_tail：还原 forward_metadata
+                （tail_forward_metadata 本身保留，不清空）
+                        ↓
+            下一次 forward 的 init_forward_metadata → 覆盖重建，回到顶部
+        ==================================================================
         """
+        # 没开 bounded replay（或这一批没建尾段）→ 没有东西要转换。
+        # tail_forward_metadata 是批级的：一个 forward 一份，None 表示这一批
+        # 晚层不走 tail 路径（例如 decode、或 skip_late_layers 的 mid-chunk）。
         if self.tail_forward_metadata is None:
             return
         from sglang.srt.layers.moe import get_moe_a2a_backend
 
+        # 前提校验，理由见上面 docstring 的两形态对比：
+        #   a2a 存在 → input_ids 是 rank-local 子集，尾段可寻址
+        #   a2a 缺失 → input_ids 是全量重排，"本 rank 的尾行"不成立
         if get_moe_a2a_backend().is_none():
             raise NotImplementedError(
                 "decoder SWA bounded replay under HCU prefill CP needs an MoE A2A "
                 "backend: without one the round-robin input ids are not rank-local"
             )
+        # 重建并【整体替换】旧的整批版本（旧对象直接丢弃，不做原地改）。
+        #
+        # legacy_cp=True 是这里的要害：
+        #   _build_late_layer_tail_metadata 内部只在
+        #       `legacy_cp or is_cp_active(forward_batch)`
+        #   成立时才走 _late_layer_tail_cp_layout（即 CP 布局）。
+        #   而 HCU 的策略 CP 未启用，is_cp_active() 恒为 False；不显式传
+        #   legacy_cp=True 的话，尾段会被当成"非 CP"重新建一遍，
+        #   仍然按整批行号，等于白做。
+        #
+        # 重建后的结构（见 _late_layer_tail_cp_layout）：
+        #   cp_metadata        InterleaveContextParallelMetadata
+        #                      （per_rank_actual_token / max_rank_len /
+        #                        per_rank_logical_token / gather_index / local_index）
+        #   token_indices      (token_indices[local] - cp_rank) // cp_size
+        #                      → 全局 extend 行号换算成本 rank 的局部行号
+        #   positions          本 rank 尾行的位置（不足处补 0）
+        #   pad_rows           max_local - 本 rank 尾行数（集合通信需等长）
+        #   local_lens(_cpu)   本 rank 每请求的尾行数
+        #   global_token_indices / req_global / pos_global
+        #                      保留全局行号，供 DSpark 注入与压缩器使用
         self.tail_forward_metadata = self._build_late_layer_tail_metadata(
             forward_batch, legacy_cp=True
         )
@@ -2007,33 +2599,257 @@ class DeepseekV4AttnBackend(
     def _build_late_layer_tail_metadata(
         self, forward_batch: ForwardBatch, legacy_cp: bool = False
     ) -> DSV4Metadata:
+        """构造 decoder bounded replay 的"尾段子批"元数据。
+
+        正常 prefill 的批 = 所有 token；晚层（late_layer_start 之后）只需要每请求
+        最后 SWA_WINDOW(128) 个 token，于是这里为晚层单独造一份完整的前置元数据。
+
+        ==================================================================
+        ★ 每个 forward 最多被调用【两次】，第二次是覆盖第一次
+        ==================================================================
+          ① init_forward_metadata（runner，进模型之前）
+               条件：开了 bounded replay
+                     and forward_mode.is_extend_without_speculative()
+                     and not skip_late_layers
+               参数：legacy_cp 缺省 False（cp_tail=None）
+               产物：【整批】尾段——此刻 CP 还没切分，行号是整批 extend 的行号
+
+          ② convert_late_layer_tail_to_hcu_cp（模型层 ForCausalLM 块 B）
+               条件：① 已产出 tail_forward_metadata
+                     and 是 round-robin 切法
+                     and can_dsa_cp_split(...) 判定这批真的切了
+               参数：legacy_cp=True
+               产物：【rank-local】尾段，直接替换 ① 的对象（旧对象丢弃）
+
+          所以同一次 forward 里：
+            · 没开 replay / 不是 prefill / mid-chunk → 0 次，tail_forward_metadata 为 None
+            · 开了 replay 但 CP 没切（短批回退）  → 1 次，保持整批语义（本 rank 拥有全部行）
+            · 开了 replay 且 CP 真的切了           → 2 次，第二次覆盖第一次
+          这也是为什么本函数要有 legacy_cp 参数：① 时 is_cp_active() 为 False，
+          必须由 ② 显式告诉它"这批已经是 rank-local 了"。
+        ==================================================================
+
+        ------------------------------------------------------------------
+        Q1. 产物是"针对 batch"还是"针对 request"？
+        ------------------------------------------------------------------
+        两种粒度都有，且分工明确——这正是容易被误读的地方：
+
+          批级唯一：对象本身（一个 DSV4Metadata），每次 forward 建一份；
+                    对象里的 core_attn_metadata / indexer 元数据也都是批级容器。
+
+          每请求（长度 = batch_size）：
+            extend_seq_lens / extend_seq_lens_cpu   本批每请求的【尾长】
+                                                    = min(SWA_WINDOW, extend_len)
+            local_lens / local_lens_cpu             CP 时：本 rank 每请求的尾行数
+            （输入侧的 seq_lens / extend_seq_lens_cpu 同样是每请求一个数）
+
+          每行（长度 = Σ尾长，按请求分组、组内保原序）：
+            token_indices       尾行在【原 extend】里的行号
+            positions           这些行的【绝对位置】—— 0-based，含历史 prefix，
+                                即"该 token 在整个序列里排第几"，不是 0..尾长-1
+            swa_replay_start    每行 SWA 窗口下界（floor）
+            out_cache_loc       尾行的 KV 写入位置
+            low_ratio_req_indices / low_ratio_pos_i64
+                                每行的请求号与位置（压缩器/indexer 用）
+            req_global / pos_global / global_token_indices（CP 时）
+
+          ★ 先明确「一行」是什么：**一行 = 一个 token**。
+            hidden 是 [tokens, hc_mult, hidden]，positions 是 [tokens]，
+            KV 池里每个 token 占一个 slot —— 所以"对 token 做选择"这件事，
+            在所有张量上都是"取哪些行"。这组数组就是"被选中的那些行"的清单。
+
+          ★ "按请求分组、组内保原序"说的是这个一维数组的排布：
+
+              [ 请求0 的尾行 | 请求1 的尾行 | 请求2 的尾行 | ... ]
+                每组内按 token 位置递增
+
+            例：extend = [1000, 200, 50]，SWA_WINDOW = 128
+                tail_lens = [128, 128, 50]           Σ = 306
+                行号      0..127   128..255   256..305
+                内容（token_indices，即原 extend 里的行号）：
+                  请求0 → 872..999     （1000-128 起的 128 行）
+                  请求1 → 1072..1199   （1200-128 起的 128 行）
+                  请求2 → 1200..1249   （1250-50  起的 50 行）
+
+            之所以是"拼接"而不是"二维 [bs, 128] 矩阵"：
+              · 各请求尾长不等（50 vs 128），补成矩形会产生无效行，
+                kernel 还得为它们额外做掩码；
+              · 拼接后的总行数正好是真正要算的行数，不浪费；
+              · 这正是 attention 输入的形态：一个 packed 的 token 序列，
+                请求边界由"每请求长度"（extend_seq_lens）表达，
+                与 cu_seqlens / seq_lens_casual 是同一套做法。
+
+          ★ 组内保原序的作用（不是随意约定）：
+            · 单请求时整段是连续的 → 可以用切片（view）代替 gather
+              （contiguous_start 快路径）；
+            · CP 下局部行号 (t - cp_rank) // cp_size 才成立；
+            · 尾段 all-gather 的 gather_index 才等于
+              owner_rank * max_local + 组内槽位。
+
+        为什么必须"批级对象 + ragged 行"而不能"每请求一个对象"？
+          attention kernel / 集合通信 / 图捕获都按【一个批一次调用】设计，
+          批级对象是它们唯一的输入；per-request 的信息用"长度数组 + 拼接行"
+          表达，跟 seq_lens vs seq_lens_casual 是同一套约定。
+
+        ------------------------------------------------------------------
+        Q2. 怎么算出来的？
+        ------------------------------------------------------------------
+          ① late_layer_tail_layout(extend_lens_cpu, seq_lens_cpu, SWA_WINDOW)
+               每请求尾长 = min(128, extend_len)
+               行分组：repeat_interleave(arange(bs), tail_lens) → 每行属于哪个请求
+               行内偏移：arange(total) - (cumsum(tail_lens) - tail_lens)[req]
+               尾行行号：(cumsum(extend_lens) - tail_lens)[req] + 行内偏移
+               floor   ：(seq_lens - tail_lens)[req]   ← 窗口下界锁在尾段起点
+          ② 用 tail_lens 当 extend 长度，递归调用 init_forward_metadata_prefill
+             → 得到一份"整批都是尾行"的完整 prefill 元数据（page_table、SWA
+               窗口、indexer 等全部按尾行重建）
+          ③ 把 tail 专属的字段挂回去：swa_out_cache_loc、low_ratio_*、
+             LateLayerTail（含 CP 布局）
+
+        ------------------------------------------------------------------
+        Q3. 前缀匹配是 page 粒度，向前扣 128 个 token 会破坏这一点吗？
+        ------------------------------------------------------------------
+        不会。关键是**顺序**：先减 128、再页对齐，两步都作用在 key 上，
+        不会互相破坏：
+
+          ① _req_radix_key 先设上限（只改 limit 字段，不复制 token）
+                 limit = len(token_ids) - reprefill_tail
+             RadixKey.__len__ = min(limit, len(token_ids)) → 有效长度变短。
+          ② match_prefix 再做页对齐（radix_cache.py）
+                 key = key.page_aligned(self.page_size)
+                 aligned_len = len(self) // page_size * page_size
+             对齐作用在【已经减过的】长度上 → 结果仍是 page_size 的整数倍。
+          ③ match_at 的返回值同样向下取整到 page_size；
+             trie 的 child_key 也是按 page_size 个 token 建键，
+             所以树里节点的边界天生就是页对齐的。
+
+        于是（记 r = L mod page_size）：
+             命中长度   = floor((L - 128) / page_size) * page_size
+             重算 token = L - 命中长度
+                        = 128 + ((L - 128) mod page_size)
+                        = r        (r >= 128)
+                          r + page_size   (r < 128)
+             取值范围 [128, 128 + page_size)
+
+        ★ 所以扣 128 之后重算量是 128..383（page_size=256），
+          比 128 最多多出 page_size-1 = 255 个 token —— 用户的直觉是对的。
+
+        ★ 换个基准看更清楚：**不开这个 hold-back 时，页对齐本身就已经让
+          L mod page_size 个 token 无法命中**（key 是对齐过的）。所以 hold-back
+          相对无 hold-back 的额外代价只有两种情形：
+             r >= 128 → 完全没多算（重算仍是 r）
+             r <  128 → 恰好多算一整页（page_size）
+          也就是说它不会"多算一点点"，要么 0、要么一整页。
+
+        ★ 这个顺序（先减 128、再对齐）是**最优**的：约束是"命中长度必须是
+          page_size 的倍数、且 <= L-128"，满足它的最大值正是
+          floor((L-128)/page_size)*page_size。任何别的顺序都更差，例如：
+            · 先对齐再减 128 → (floor(L/ps)-1)*ps → 重算 256..511
+            · 把 hold-back 设成一整页（ps）→ 重算 256..511
+
+        补充：radix 的 page_size 就是 KV 池的 page_size（CacheInitParams.page_size），
+        所以命中长度天然是整页的，分配时不需要处理"半页共享前缀"。
+        例外是 chunked prefill 的续块：那时 prefix_len 来自 seq_len - extend_len，
+        不经过 radix 匹配，可以非对齐 —— 所以 alloc_extend 仍需支持半页续写。
+
+        正确性后果（upstream #41303 的由来）：
+          晚层的 SWA KV 只有尾行被写。若前缀被别的请求复用、且复用边界不在
+          某次 extend 的尾段上，那些位置的行就从未写过 —— 于是
+          swa_reprefill_tail_tokens() 要把匹配末尾 128 token 退回重算。
+
+        CP 交互：cp_tail 是"按本 rank 切分"后的尾段布局，供尾段自己的
+          all-gather 使用（legacy CP 由 convert_late_layer_tail_to_hcu_cp 触发）。
+        """
         # Each request contributes only its last SWA_WINDOW extend tokens, with the
         # window floored at the tail start: window KV before it is never written here.
+        # 【输入】两个每请求的 CPU 长度表：本批每请求 extend 了多少 token、
+        #   以及它的历史总长（seq_len）。尾长与 floor 都由这两者推出。
         extend_lens_cpu = forward_batch.extend_seq_lens_cpu
         seq_lens_cpu = forward_batch.seq_lens_cpu
         assert extend_lens_cpu is not None and seq_lens_cpu is not None
         device = forward_batch.out_cache_loc.device
+        # 【Q2 ①】纯 CPU 长度表 → 三个每行/每请求量（不碰 GPU 数据）：
+        #   tail_lens_cpu      list[int]  len = bs      每请求：min(SWA_WINDOW, extend_len)
+        #   token_indices      int64      (Σ尾长,)      每行：尾行在【原 extend】里的行号
+        #                                               （按请求分组、组内保原序）
+        #   swa_replay_start   int32      (Σ尾长,)      每行：窗口下界 floor = seq_len - tail_len
+        #                      ★ floor 锁在尾段起点，保证晚层不会去读尾段之前、
+        #                        本次没写过的 SWA 行（这是正确性的关键）
+        #
+        #   形状要点：两个张量的第 0 维都是 Σ尾长 —— 不是 bs，也不是 bs×128。
+        #   例：extend_lens=[200, 50]，SWA_WINDOW=128
+        #         tail_lens_cpu   = [128, 50]              （len=2）
+        #         token_indices   = (178,) int64  [72..199, 200..249]
+        #         swa_replay_start= (178,) int32  [5072]*128 + [0]*50
+        #   其中请求1 的 token_indices 从 200 起（批内行号，紧跟请求0 的 200 行），
+        #   而 floor=0 是它自己的绝对位置 —— 两者不在同一坐标系，不能互相索引。
         token_indices, tail_lens_cpu, swa_replay_start = late_layer_tail_layout(
             extend_lens_cpu=extend_lens_cpu,
             seq_lens_cpu=seq_lens_cpu.tolist(),
             tail_len=SWA_WINDOW,
             device=device,
         )
+        # 单请求快路径：批里只有一个请求时，尾行就是 extend 的最后 n 行，可以直接
+        # 切片（view）；多请求时必须按 token_indices gather。
+        # 这个值会一路传到 _tail_rows，决定走哪条路。
         contiguous_start = (
             extend_lens_cpu[0] - tail_lens_cpu[0] if len(extend_lens_cpu) == 1 else None
         )
+        # 取尾行的 KV 写入位置 —— 只写这些行。
+        # 这正是晚层 SWA 只有尾行被写的来源，也是 swa_reprefill_tail_tokens()
+        # 必须把匹配末尾退回重算的原因。
         out_cache_loc = _tail_rows(
             forward_batch.out_cache_loc,
             token_indices=token_indices,
             contiguous_start=contiguous_start,
         )
+        # 每请求尾长搬到设备端：既当 extend_seq_lens 传给元数据构造，
+        # 也要用于 repeat_interleave 展开成每行。
         tail_lens = torch.tensor(tail_lens_cpu, dtype=torch.int32, device=device)
+        # CP 布局（可选）。cp active 有两种判据：
+        #   legacy_cp=True  → HCU：本函数在 CP 切分之后被显式调用
+        #   is_cp_active()  → 策略 CP：runner 已经切过
+        # 返回 None 表示走非 CP 分支（整批行号语义）。
         cp_tail = (
             self._late_layer_tail_cp_layout(forward_batch, token_indices, tail_lens)
             if legacy_cp or is_cp_active(forward_batch)
             else None
         )
 
+        # 【Q2 ②】关键一步：给尾段【重新造一份完整元数据】。
+        #
+        # ── 先说要解决什么问题 ─────────────────────────────────────
+        #   attention kernel 不认识"请求"，它只认识"一批行"，每行都要问：
+        #       · 我该读哪些 KV 页？      → page_table（每行一行）
+        #       · 我的因果长度/位置多少？  → seq_lens_casual / positions
+        #       · 我的 SWA 窗口从哪开始？  → 窗口元数据（带 floor）
+        #       · 我写 KV 写到哪？        → *_out_loc
+        #   这套东西每个 forward 由 runner 的 init_forward_metadata 按【整批】
+        #   造一次。但晚层要跑的行只是"每请求最后 128 行"，行集合变小了：
+        #   整批元数据的行数是几千，晚层的 x 只有 165 行 —— 直接拿来用会
+        #   行数不匹配、读到非尾行的页、KV 写到错误槽位。
+        #
+        # ── 再讲这一步的"技巧" ───────────────────────────────────
+        #   这个构造函数本质是纯函数：
+        #       (seq_lens, extend_lens, out_cache_loc, ...) → 元数据
+        #   所以不需要为尾段另写一套逻辑，只要【换一套长度参数】再调一次：
+        #
+        #       extend_seq_lens   = tail_lens          改成尾长
+        #       extend_start_loc  = cumsum(tail)-tail  尾段自己的前缀和
+        #       num_tokens        = Σ tail_lens        行数变小
+        #       out_cache_loc     已经是尾行子集（上层用 _tail_rows 取好）
+        #       seq_lens          仍然传【完整】seq_len ← 这点最容易疑惑
+        #
+        #   为什么 seq_lens 要传完整的？因为因果长度是"从 seq_len 往回数 tail 个"：
+        #       尾段第 k 行的因果长度 = seq_len - tail_len + k + 1
+        #   于是这一批的"前缀长度"自然等于 seq_len - tail_len，
+        #   正好等于窗口下界 floor —— 晚层就只会在尾段内部做注意力，
+        #   不会去读尾段之前那些本次没写过的 SWA 行。
+        #
+        # ── 产出 ──────────────────────────────────────────────────
+        #   尾段自己的 page_table / 因果长度与位置 / SWA 窗口（带 floor）/
+        #   只覆盖尾行的写入落点 / （适用时）indexer 元数据。
+        #   晚层拿着这份元数据跑 165 行，就和"单独 prefill 这 165 行"等价。
         metadata = self.init_forward_metadata_prefill(
             max_seq_len=int(seq_lens_cpu.max().item()),
             req_pool_indices=forward_batch.req_pool_indices,
@@ -2048,6 +2864,19 @@ class DeepseekV4AttnBackend(
             forward_batch=forward_batch if cp_tail is not None else None,
             cp_metadata=cp_tail["cp_metadata"] if cp_tail is not None else None,
         )
+        # 尾段的 SWA 写落点。三种形态，按"池的地址空间"区分：
+        #
+        #   ① request_window 模式（encoder SWA replay）
+        #        layout.write_loc —— 已经是"请求私有环形缓冲"的行号，
+        #        不在 full 池的 slot 空间里，所以不用翻译。
+        #
+        #   ② 常规（本函数绝大多数情况）
+        #        translate_loc_from_full_to_swa(out_cache_loc)
+        #        = 查表 full_to_swa_index_mapping[full_slot]
+        #        （表由 SWA 分配器在分配/释放时维护，末尾有 -1 哨兵）
+        #
+        #   ③ 注意这里传的 out_cache_loc 是【尾行子集】（上面刚用 _tail_rows 取过），
+        #      不是整批的 forward_batch.out_cache_loc —— 晚层只写这些行。
         swa_out_cache_loc = (
             metadata.core_attn_metadata.request_window_layout.write_loc
             if self.token_to_kv_pool.request_window is not None
@@ -2056,6 +2885,8 @@ class DeepseekV4AttnBackend(
             )
         )
         metadata.core_attn_metadata.swa_out_cache_loc = swa_out_cache_loc
+        # 把每请求的 req_pool_indices 展开成每行（长度 = Σ尾长）。
+        # 压缩器与 indexer 都按行访问请求级状态，所以要这份行级展开。
         metadata.low_ratio_req_indices = torch.repeat_interleave(
             forward_batch.req_pool_indices.to(torch.int64), tail_lens.to(torch.int64)
         )
@@ -2065,6 +2896,33 @@ class DeepseekV4AttnBackend(
             contiguous_start=contiguous_start,
         )
         metadata.low_ratio_pos_i64 = positions.to(torch.int64)
+        # 两种尾段形态。**核心只差一件事：token_indices 用哪套坐标系**，
+        # 其余差异都是这件事的连带结果（下表 A = 非 CP，B = CP）。
+        #
+        #   字段                  A 非 CP                      B CP
+        #   ─────────────────────────────────────────────────────────────────────
+        #   token_indices        整批 extend 行号             本 rank 的【局部】行号
+        #                        (Σ尾长,) 例 72..236         (counts[cp_rank],) 例 9..29
+        #                        用来切本 rank 的 hidden      同为切 hidden，但行集已变
+        #   positions            绝对位置                    本 rank 行位置，
+        #                        (Σ尾长,)                    (max_local,) 【补 0 到 max_local】
+        #   contiguous_start     bs==1 时有值（切片快路径）  恒 None（行 [r,r+8,…] 不连续）
+        #   pad_rows             0                           max_local - counts[cp_rank]
+        #   cp_metadata          None                        InterleaveContextParallelMetadata
+        #   local_lens(_cpu)     None                        本 rank 每请求尾行数
+        #   req_global/pos_global None                       全局行级请求号/位置（压缩器用）
+        #   global_token_indices None                        整批 extend 行号（DSpark 注入用）
+        #   ─────────────────────────────────────────────────────────────────────
+        #   两边相同的：extend_seq_lens(_cpu)（每请求尾长，全局语义不变）。
+        #
+        # ★ 为什么 B 要保留 global_*：晚层真正"算"用局部行号，但两处下游需要全局视角：
+        #     · 压缩器按【全局 token 顺序】写压缩状态 → req_global / pos_global
+        #     · DSpark 注入按【全局 extend 索引】取行 → global_token_indices
+        #   用局部行号会写到别的请求的位置上。
+        #
+        # ★ 为什么 A 的 positions 不补零而 B 要补：A 的行数就是真实行数（Σ尾长），
+        #   没有 pad；B 的行数被补齐到 max_local（集合通信要等长），
+        #   pad 行的位置只能填 0（不会被任何 query 读到）。
         if cp_tail is None:
             # Without CP, tail rows index the full extend on this rank.
             metadata.late_layer_tail = LateLayerTail(
@@ -2099,28 +2957,262 @@ class DeepseekV4AttnBackend(
         token_indices: torch.Tensor,
         tail_lens: torch.Tensor,
     ) -> dict:
+        """解决什么问题：**分活分不匀，但收工时要交出同样多**。
+
+        用发牌来想这件事。
+
+        【背景】晚层要算的是一批"尾行"（每请求最后 128 个 token），
+        一共 total 行，排成一张清单：
+
+            清单:  [行0][行1][行2] ... [行 total-1]
+
+        【矛盾】CP 的 8 个 rank 要按 i % 8 把这张清单分掉，各算各的，
+        算完再用 all-gather 收回来。而 all-gather 有个硬要求：
+        **8 个人必须交出同样张数**，否则集合通信对不齐。
+
+        可是 50 行分给 8 个人，不可能人人一样：
+
+            0号 7 行、1号 7 行、2~7号 各 6 行      ← 有人少一行
+
+        于是本函数就干三件事：
+
+        ┌─ ① 分活 ─────────────────────────────────────────────┐
+        │ 行的 extend 行号 v 归 v % 8 号。本 rank 只拿自己那几行。│
+        └──────────────────────────────────────────────────────┘
+        ┌─ ② 补齐 ─────────────────────────────────────────────┐
+        │ 只有 6 行的人补 1 行【空白行】，凑到 7 行。          │
+        │ 空白行没有任何 query 会读到，纯粹为了形状一样。      │
+        └──────────────────────────────────────────────────────┘
+        ┌─ ③ 还原 ─────────────────────────────────────────────┐
+        │ 收回来的结果按"人"排：                               │
+        │     [0号的7行][1号的7行][2号的7行]...[7号的7行]      │
+        │ 但我们要的是原来的顺序 行0 行1 行2 ...               │
+        │ 所以要一张对照表：第 i 行收回来后站在第几个位置。    │
+        └──────────────────────────────────────────────────────┘
+
+        对应三个产物：
+            local_index    "本 rank 拿走哪几行"（含空白行的占位号）
+            pad_rows       "补几行"
+            gather_index   "第 i 行 → 收回来后的第几个位置"
+
+        ==================================================================
+        两个缓冲区（别混！长度都是 cp_size*max_local，但排法完全不同）
+        ==================================================================
+
+        ▌缓冲区 A：元数据缓冲（local_index 指这里）
+        它是 init_forward_metadata_prefill 按 padded_num_tokens 建的，
+        长度 = cp_size*max_local = 56。前 total 行是真实数据，后面是执行 padding：
+
+            下标   0    1    2   ...  49   │  50   51   52   53   54   55
+                  ┌────── 真实尾行 ───────┐ ┌────── 执行 padding ──────┐
+            内容  行0  行1  行2  ...  行49 │ 空   空   空   空   空   空
+
+          这 6 个空格子正好分给 rank2..rank7 各一个（它们各缺 1 行），
+          所以 rank2 的 local_index 最后一个数是 50：
+
+            rank2.local_index = [2, 10, 18, 26, 34, 42, 50]
+                                 └── 6 个真实行号 ──┘  └ 它专用的空格 ┘
+
+          ▶ 一句话：local_index 回答"我从缓冲区 A 取哪 7 行来算"。
+
+        ▌缓冲区 B：收工缓冲（gather_index 指这里）
+        它是 all-gather 的输出，按"人"分块，每块 max_local 行：
+
+            块0(rank0)        块1(rank1)        块2(rank2)          块7(rank7)
+            位置 0..6         位置 7..13        位置 14..20         位置 49..55
+            ┌──────────────┐ ┌──────────────┐ ┌──────────────┐   ┌──────────────┐
+            │行0 行8 行16  │ │行1 行9 行17  │ │行2 行10 行18 │   │行7 行15 行23 │
+            │行24 行32 行40│ │行25 行33 行41│ │行26 行34 行42│   │行31 行39 行47│
+            │行48          │ │行49          │ │(空)          │   │(空)          │
+            └──────────────┘ └──────────────┘ └──────────────┘   └──────────────┘
+
+          块内顺序 = 该 rank 在原始清单里出现的前后顺序；
+          块尾那个"(空)"是它补的空白行（只有行数不足 max_local 的 rank 才有）。
+
+          ▶ 一句话：gather_index 回答"第 i 行在缓冲区 B 的第几格"。
+            第 i 行属于 rank r、是组内第 k 个 → 第 r 块的第 k 格
+            = r * max_local + k
+
+        收工后要做的只有一件事：
+
+            output[gather_index]  →  [行0, 行1, 行2, ..., 行49]   ← 原始顺序回来了
+
+        ── gather_index 到底是什么：一张"转置地址表" ─────────────────
+        把原始清单按 8 个一组摆成格子（round-robin 分活就是竖着切给 8 个人）：
+
+                  列0   列1   列2  ... 列7        ← 列 = rank
+            组0   行0   行1   行2  ... 行7
+            组1   行8   行9   行10 ... 行15
+            组2   行16  行17  行18 ... 行23
+            ...
+
+        收工缓冲 B 是"按列读出来"的（列0 的全部、再列1 的全部…，每列 7 格）；
+        而我们要的原始顺序是"按行读"。两者之间正好差一个转置，
+        gather_index 就是这个转置的地址表：
+
+        通用定义（代码就是这么算的，不要只记下面的特例）：
+
+            gather_index[i] = owner(token_indices[i]) * max_local
+                              + /* 该 owner 在清单里第几次出现 */
+
+          其中 owner(v) = v % cp_size（v 是 extend 行号的值，不是 i）。
+
+        ★ 特例：当清单里的值恰好从 0 开始、且连续无缺口时（本节的单请求例子
+          就是这样，值是 0..49），owner 就等于 i % 8，于是可以写成
+
+              gather_index[i] = (i % 8) * 7 + (i // 8)      ← 仅此情形成立
+
+          代入前 16 行看得出"转置"的样子：
+
+              i     0   1   2    3    4    5    6    7 │ 8   9   10  11  12  13  14  15
+              gi    0   7   14   21   28   35   42   49│ 1   8   15  22  29  36  43  50
+                    └──── 各 rank 的第 1 格 ──────────┘└──── 各 rank 的第 2 格 ──────┘
+
+          但多请求时清单里会有缺口（请求之间的非尾行），这个简式就不再成立，
+          必须回到通用定义（下一节的多请求算例就是这种情况）。
+
+        按 i 递增去取，等于"先取每块第 0 格、再取每块第 1 格…"，
+        取出来的自然是 行0 行1 行2 …
+
+        ★ 它永远不指"(空)"格子：只用到第 0..counts[r]-1 格。
+        ★ 两个缓冲区长度都等于 cp_size*max_local
+          （A: total + Σpad = 56；B: Σ_r max_local = 8×7 = 56），
+          但排法完全不同 —— 别把 local_index 拿去索引 B，或反之。
+
+        ==================================================================
+        返回值：先看一个【两请求】的例子，再把每个字段逐个说清
+        ==================================================================
+            bs = 2，tail_len = 128
+            extend_lens   = [200, 37]        ← 请求1 是短 extend
+            tail_lens     = [128, 37]        total = 165
+            token_indices = [72..199] ∪ [200..236]
+                            （两个请求的尾段，请求之间可有缺口）
+
+        ── 先把这笔账算清楚：165 行分给 8 个 rank ────────────────────
+            165 ÷ 8 = 20 余 5
+              → 前 5 个 rank 各得 21 行，后 3 个各得 20 行
+                  counts[r]      = [21,21,21,21,21,20,20,20]   各人实得
+                  max_local      = 21                          统一标准（人人按 21 算）
+                  pads[r]        = max_local - counts[r]
+                                 = [0,0,0,0,0,1,1,1]           各人缺几行
+                  Σpad           = 3                           共补 3 行空白
+                  padded 空间    = 8×21 = 168 = 165 + 3        等长缓冲的总格数
+
+        ★ 这四个数都是【整批聚合】的结果，不是"每请求"的量。
+          整批里只有 local_lens 是每请求一个数（见下）。
+
+        【形状记法】括号里带逗号 = 一维张量：
+            (21,)    → 1-D，21 个元素        （torch 里显示 torch.Size([21])）
+            (21, 1)  → 2-D，21 行 1 列       ← 注意与上者的区别
+        写成 (counts[cp_rank],) 是"长度随本 rank 实得行数变化"的意思：
+            rank0..4 的 counts[cp_rank] = 21 → 形状 (21,)
+            rank5..7 的 counts[cp_rank] = 20 → 形状 (20,)
+        所以同一个字段在不同 rank 上形状可能差 1，这正是 pad_rows 存在的原因。
+
+        ▸ cp_metadata —— 一个对象，把两张表 + 三个尺寸参数打包给下游。
+          逐项看"谁读它、读了干什么"：
+
+            字段                      本例取值                  谁读              用途
+            ─────────────────────────────────────────────────────────────────────
+            .local_index              (21,) int64               apply_cp_reindex  我取 A 的哪 21 行
+            .gather_index             (165,) int64              尾段 all-gather   第 i 行在 B 的第几格
+                                      ★ 为什么是 165 而不是 21：
+                                        它按【全部尾行】生成（每行一个地址），
+                                        因为 all-gather 的目标是还原【整段尾序】，
+                                        供压缩器按全局顺序写压缩状态。
+                                        "只看本 rank 的 21 行"是 local_index 的活，
+                                        两者长度天然不同：165 vs 21。
+                                        （168 个格里只有 165 格被指向，
+                                          另外 3 格是空白行，永远不被取。）
+            .per_rank_actual_token    [21]*8                    集合通信          每块统一 21 行
+            .per_rank_logical_token   [21,21,21,21,21,20,20,20] MoE token 计数    真实行数
+            .total_seq_lens           165                       日志/元数据       真实行总数
+
+          ★ actual 与 logical 必须分开，别混用：
+                actual  = 21       补齐后的统一尺寸（集合通信按它对齐）
+                logical = 20 或 21 真实行数（MoE dispatch 只该看到这些）
+             把 actual 当 logical 用 → 3 个空白行会被当真实 token 送进专家。
+
+          ★ 三个"行数"各不相同，不能互相替代：
+                165 = total_seq_lens            真实尾行数（Σ min(128, extend)）
+                168 = Σ per_rank_actual_token   补齐后行数（含 3 个空白）
+                256 = bs × tail_len             若每请求都满 128 的理论上限
+             本例请求1 只有 37 行尾段（短 extend），所以真实只有 165 行。
+
+        ▸ local_token_indices —— "这些行在【我自己的 extend】里排第几"
+             形状 (counts[cp_rank],) int64：rank0 是 (21,)、rank7 是 (20,)
+             ★ 不补零，长度 = max_local - pad_rows
+             公式 (global_row - cp_rank) // cp_size
+             例 rank0 → [9,10,...,29]
+                  其中 9..24 来自请求0（16 行），25..29 来自请求1（5 行）
+                rank7 → [9,10,...,28]（16 + 4 = 20 行）
+             ★ 它是【跨请求连续编号】的：请求1 的行紧接在请求0 之后，
+               不是每个请求都从 0 开始
+             用途 切 hidden_states / positions（t[idx]），所以必须是索引
+
+        ▸ local_positions —— "这些行在整个序列里的绝对位置"
+             形状 (max_local,) = (21,)
+             ★ 已补零：空白行的位置填 0
+             ★ 与上一项的区别：索引不补零、数据补零，长度相差 pad_rows，
+               两者不能互相顶替
+             用途 晚层 RoPE 与窗口计算 —— 它是要被读的【数据】
+
+        ▸ local_lens / local_lens_cpu —— 唯一的"每请求"字段
+             形状 (bs,) = (2,)
+             例 rank0 → [16, 5]   （请求0 分到 16 行、请求1 分到 5 行）
+                rank7 → [16, 4]   （它整批只有 20 行）
+             Σ local_lens = counts[cp_rank]
+             用途 按请求切分注意力、算每请求的局部长度
+
+        ▸ pad_rows —— 整批聚合后本 rank 还缺几行（int）
+             例 rank0..4 为 0，rank5..7 为 1
+
+        小抄（粒度 + 形状）：
+            字段                   形状                 粒度
+            local_lens             (bs,)                每请求
+            local_token_indices    (counts[cp_rank],)   每行（不补零）
+            local_positions        (max_local,)         每行（补零）
+            gather_index           (total,)             每行（全批）
+            per_rank_actual_token  [max_local]*cp_size  每 rank
+        """
         cp_rank = get_parallel().attn_cp_rank
         cp_size = get_parallel().attn_cp_size
         device = token_indices.device
         total = token_indices.shape[0]
+        # ---- ① 归属：round-robin 的规则就是 t % cp_size ----
+        # token_indices 是【extend 行号】，而 CP 切分也是按 extend 行号做的，
+        # 所以取模即得 owner，不需要额外映射。
         owner_rank = token_indices % cp_size
         counts = torch.bincount(owner_rank, minlength=cp_size).tolist()
         max_local = max(counts)
+        # ---- ② 算 gather_index：全局行号 → rank-major 打包槽位 ----
+        # order 是按 owner 稳定排序后的行下标（同 rank 内保持原顺序）。
         order = torch.argsort(owner_rank, stable=True)
+        # rank_starts[r] = rank r 的组在排序后数组里的起始位置。
         rank_starts = torch.tensor(
             [sum(counts[:r]) for r in range(cp_size)],
             dtype=torch.int64,
             device=device,
         )
+        # slot：每个行在【自己 rank 组内】的偏移（0..counts[r]-1）。
+        #   排序后的位置 arange(total) 减去本组起点，再 scatter 回原行序。
         slot = torch.empty_like(owner_rank)
         slot[order] = (
             torch.arange(total, device=device) - rank_starts[owner_rank[order]]
         )
+        # 打包槽位 = 块起点(rank*max_local) + 组内偏移。
+        # all-gather 的输出就是 rank-major 等长块，所以
+        # output_tensor[gather_index] 正好还原成全局尾序。
         gather_index = owner_rank * max_local + slot
 
+        # ---- ③ 本 rank 的行选择器 local_index ----
         local_tail_rows = (owner_rank == cp_rank).nonzero().squeeze(1)
         pad_rows = max_local - counts[cp_rank]
         # Give each rank distinct padding rows in the compact tail metadata.
+        # 填充行号从 total 之后开始，并按前面各 rank 的 pad 总量错开，
+        # 保证每个 rank 的填充区互不重叠（总和恰好填满 cp_size*max_local）。
+        # 这些行在 padded 空间里是"执行 padding"，内容为零、不会被任何 query 读到，
+        # 它们存在的唯一目的是让每个 rank 的形状都等于 max_local。
         pad_start = total + sum(max_local - c for c in counts[:cp_rank])
         local_metadata_rows = torch.cat(
             [
@@ -2128,17 +3220,23 @@ class DeepseekV4AttnBackend(
                 torch.arange(pad_start, pad_start + pad_rows, device=device),
             ]
         )
+        # ---- ④ 每行属于哪个请求（用于算 local_lens）----
+        # 展开成每行一个 request id，行序与 token_indices 一致。
         tail_request_ids = torch.repeat_interleave(
             torch.arange(forward_batch.batch_size, device=device),
             tail_lens.to(torch.int64),
             output_size=total,
         )
+        # ---- ⑤ 本 rank 的行位置（真实行 + 补零到 max_local）----
         local_positions = torch.cat(
             [
                 forward_batch.positions[token_indices[local_tail_rows]],
                 forward_batch.positions.new_zeros(pad_rows),
             ]
         )
+        # ---- ⑥ 供 all-gather / reindex 消费的元数据 ----
+        # per_rank_actual_token 取统一值 max_local（形状对齐用），
+        # 真实行数放在 per_rank_logical_token（MoE 的 non-padded 计数要用它）。
         cp_metadata = InterleaveContextParallelMetadata(
             per_rank_actual_token=[max_local] * cp_size,
             max_rank_len=[max_local] * cp_size,
@@ -2148,11 +3246,16 @@ class DeepseekV4AttnBackend(
             gather_index=gather_index,
             local_index=local_metadata_rows,
         )
+        # 本 rank 每请求有几行：对真实行的 request id 做直方图。
+        # Σ local_lens = counts[cp_rank]（填充行不参与统计）。
         local_lens = torch.bincount(
             tail_request_ids[local_tail_rows], minlength=forward_batch.batch_size
         )
         return dict(
             cp_metadata=cp_metadata,
+            # 全局 extend 行号 → 本 rank 的局部行号：
+            #   t ≡ cp_rank (mod cp_size)，本 rank 的第 k 行就是 t = cp_rank + k*cp_size
+            #   所以 k = (t - cp_rank) / cp_size
             local_token_indices=(token_indices[local_tail_rows] - cp_rank) // cp_size,
             local_positions=local_positions,
             local_lens_cpu=local_lens.tolist(),
@@ -2162,28 +3265,175 @@ class DeepseekV4AttnBackend(
 
     def enter_late_layer_tail(self, forward_batch: ForwardBatch) -> tuple:
         """Switch the late layers onto the tail; the return value goes back to
-        exit_late_layer_tail."""
+        exit_late_layer_tail.
+
+        ==================================================================
+        ★ 执行顺序（六步，缺一步就会读到错的行/错的元数据）
+        ==================================================================
+          ① 存现场：saved = (forward_metadata, attn_cp_metadata,
+                            local_dp_buffer_len)
+             这三个都在后面被改掉，必须原样存下来给 exit 还原。
+          ② 桥接 candidate_metadata：整批的 request_masks / request_block_ids
+             按每请求末尾 t 行裁成尾段版本（t = local_lens_cpu 或 extend_seq_lens_cpu）。
+          ③ 桥接 sparse top-k 三件套：早层（L0..L20）已把 top-k 结果写进
+             【整批】元数据的 buffer；晚层要用同一批结果，所以按
+             tail.real_rows(...) 把尾行拷进【尾段】元数据的 buffer，
+             其余位置保持 -1（padding）。
+             ★ 晚层为什么要用：V4.1 prefill 的注意力 = 本行 SWA 窗口
+               + "选中的 top-k 个压缩块"。选块结果就存在这三件套里
+               （page_indices 给稀疏 kernel 用、raw_indices 给 workspace
+               做 rebase），晚层读压缩 KV 时必须沿用它。
+             ★ 为什么不重算：这些索引是【按 ratio 跨层共享】的
+               （fill_all_compressed_indices 的注释："Share the full-position
+               indices across layers of this ratio"）。重算会选出不同的块，
+               早层已建好的 workspace 就会错位。
+          ④ 换指针：self.forward_metadata = tail_metadata
+          ⑤ 三处"不还原、而是重设"的全局状态：
+               · request_window.activate(尾段 layout)   ← encoder replay 的环形缓冲
+               · CP：forward_batch.attn_cp_metadata = tail.cp_metadata
+                     + set_local_dp_buffer_len(Σ per_rank_actual_token)
+               · LayerSplit：reset_batch_active_pages()  ← 整批选页缓存作废
+          ⑥ 返回 saved（exit_late_layer_tail 用它还原 ①）
+
+          为什么要⑤：元数据换了但全局状态没换，后端仍按整批视图取页/取缓冲，
+          行数与页表立刻对不上（症状是读到别的请求的行，或越界）。
+
+        ==================================================================
+        ★ 尾段元数据是【另一个对象】，不是"覆盖"也不是"在原对象上加字段"
+        ==================================================================
+        一次 forward 里同时存在两份 DSV4Metadata：
+
+            self.forward_metadata       ← 整批版（L0..L20 期间用）
+            self.tail_forward_metadata  ← 尾段版（L21..L39 期间用）
+
+        本函数做的是"换指针"：把 self.forward_metadata 指向尾段对象，
+        exit_late_layer_tail 再还原。所以：
+
+          · 整批对象不会被改写，退出后原样可用
+          · 尾段对象在一次 forward 内只构造一次（共 1~2 次调用，见
+            _build_late_layer_tail_metadata 的 docstring），之后反复切换
+
+        ── 尾段对象里有什么 ───────────────────────────────────────
+        【A】全新构造（独立显存，与整批版互不影响）
+             core_attn_metadata.page_table / seq_lens_casual / positions_casual
+             core_attn_metadata.req_pool_indices_repeated
+             core_attn_metadata.swa_page_indices / swa_topk_lengths
+             core_attn_metadata.raw_out_loc / swa_out_cache_loc / c1_out_loc / …
+                 （都只覆盖尾行）
+             core_attn_metadata.c1/c2_sparse_page_indices / _topk_lengths /
+                 _raw_indices、*_flashmla_metadata      （按尾段行数重新分配）
+             core_attn_metadata.request_window_layout  （若有 request_window）
+             low_ratio_req_indices / low_ratio_pos_i64 （每行的请求号与位置）
+             late_layer_tail（LateLayerTail：token_indices / positions /
+                 swa_out_cache_loc / pad_rows / cp_metadata / local_lens / …）
+             indexer_metadata / c1,c2_indexer_metadata / c4,c128_compress_metadata
+                 → V4.1 非图 prefill 全为 None
+
+        【B】从整批对象"拷过来"的两处桥接（下面代码里能看到）
+             ① sparse top-k 三件套（page_indices / topk_lengths / raw_indices）：
+                L0..L20 已经算好 top-k，晚层直接用，按 tail.real_rows() 取行
+             ② candidate_metadata（request_masks / request_block_ids）：
+                按 tail_lens 取每请求末尾 t 行
+
+        【C】不复制、共享同一份（只读源或全局单例）
+             token_to_kv_pool（KV 池本身）、req_to_token、page_table 的源表、
+             forward_batch.positions / seq_lens
+             —— 它们只是"数据来源"，不属于任何一份元数据
+
+        ── 切换时改动的全局状态（必须在 exit 里还原）────────────
+             self.forward_metadata          ← 存进 saved[0]
+             forward_batch.attn_cp_metadata ← 存进 saved[1]
+             get_local_dp_buffer_len()      ← 存进 saved[2]
+          另外两处"不还原、而是重新选"：
+             request_window.activate(尾段的 request_window_layout)
+             LayerSplit 池 reset_batch_active_pages()
+                （整批的选页缓存是按整批行算的，尾段读别的行，必须作废）
+        =================================================================="""
+        # ── ① 拿到"要切过去的那一份元数据" ─────────────────────────────
+        #   AttnBackend 上挂着两个 DSV4Metadata 实例：
+        #     self.forward_metadata      ← 整批（本函数要把它换掉）
+        #     self.tail_forward_metadata ← 尾段（就是这一个）
+        #   尾段版由 init_forward_metadata 建；CP 真切时块 B 的
+        #   convert_late_layer_tail_to_hcu_cp 又用 rank-local 行重建过一次。
         tail_metadata = self.tail_forward_metadata
+        # 能走到这里它必然存在（块 4 进 else 的条件与"造它"的条件镜像），
+        # 这行断言只是防止以后有人改了条件却忘了这里。
         assert tail_metadata is not None, "no tail metadata for this forward"
+
+        # ── ② 存现场：下面有三处全局状态会被改，原样留下给 exit 还原 ───────
+        #     [0] self.forward_metadata  ← 第 ④ 步会换成 tail_metadata
+        #     [1] attn_cp_metadata       ← CP 分支会换成尾段那套
+        #     [2] local_dp_buffer_len    ← 同上（DP gather 缓冲的行数）
+        #   三者分属不同对象（后端属性 / batch 字段 / 模块级单例），
+        #   所以才需要一个元组把它们一起带出来。
         saved = (
             self.forward_metadata,
             forward_batch.attn_cp_metadata,
             get_local_dp_buffer_len(),
         )
+
+        # ── ③ 取出"行描述"（LateLayerTail），后面两步都要用它 ─────────────
+        #   注意：这里只是取它的一个字段，整份元数据要到第 ④ 步才换上。
         tail = tail_metadata.late_layer_tail
+        # 每请求的行数（下面裁 candidate 时"每请求末尾取 t 行"要用）：
+        #   CP  ：local_lens_cpu     本 rank 在每个请求上分到几行
+        #                            Σ = counts[cp_rank]（不含空白行）
+        #   非CP：extend_seq_lens_cpu 该请求的尾长 min(128, extend_len)
+        # 判据用 cp_metadata 是否为 None —— 它只在 CP 布局里才被填。
         tail_lens_cpu = (
             tail.local_lens_cpu
             if tail.cp_metadata is not None
             else tail.extend_seq_lens_cpu
         )
+        # ── ④ 桥接 candidate_metadata（候选块）────────────────────────────
         # TODO(candidate): goes away once the source publishes its tail rows straight
         # onto the tail metadata (publish_prefill); until then cut the full masks.
+        #
+        # 它是什么：L20 那个"候选源层"发布的【候选块集合】。两个字段是同一份
+        #   候选集的两种表示（稠密掩码 / 稀疏块号），形状要分开记：
+        #
+        #     request_masks      List[Tensor]  长度 = bs
+        #                        第 b 项 → [rows_b, lc_b]   bool  稠密掩码
+        #                                     ↑ query 行   ↑ 该请求的压缩位置数
+        #     request_block_ids  List[Tensor]  长度 = bs
+        #                        第 b 项 → [rows_b, K_b]    int32 稀疏块号（-1 填充）
+        #
+        #   三个量的来历（ratio = 1/2，block_size = candidate_block_size = 8）：
+        #     rows_b = 该请求在本批的 query 行数
+        #              prefill 时 = extend_len（每个 token 都是一个 query）
+        #              尾段版 = min(128, extend_len)
+        #     lc_b   = 该请求的压缩域长度 = seq_b // ratio
+        #     K_b    = min(candidate_topk_blocks=2048, ceil(lc_b / 8))
+        #              每块 = 8 个压缩位置，所以块数上限是 ceil(lc_b/8)
+        #
+        #   举例（ratio=1）：
+        #     请求0：seq=8192 → lc=8192、块数=1024 → K=1024
+        #            request_block_ids[0] = [extend0, 1024] int32
+        #            request_masks[0]     = [extend0, 8192] bool   ← 稠密，非常贵
+        #     请求1：seq=64   → lc=64、块数=8      → K=8
+        #            request_block_ids[1] = [extend1, 8] int32
+        #     1M 上下文：lc=1M、块数=131072 > 2048 → K 顶到 2048
+        #
+        #   ★ 为什么实际常常只有 block_ids 有值：稠密掩码是 O(rows × seq)，
+        #     长上下文下不可接受。HCU 路径只发布紧凑的块号，掩码在消费端
+        #     `_prefill_candidate_mask` 里由块号重建（scatter → repeat_interleave(8)）。
+        #
+        #   ★ 每行的块号是【各自选出来的】（select_candidate_block_ids 逐行 top-k），
+        #     不是"每请求一份"——所以列宽 K_b 是该请求所有行里保留数最多的那个。
+        # 谁写的：候选源层（candidate_source_layer_id=20）在 publish_prefill 里发布。
+        # 谁读的：后面那些 uses_candidates 的索引层（24/28/32/36），只在池子里搜。
+        #
+        # 为什么这里要"裁"：早层按【整批行】发布（rows_b 是该请求的完整 extend），
+        # 而晚层只有最后 t 行 —— 所以每个请求取【末尾 t 行】。
+        #   mask[mask.shape[0] - t :] 就是"从倒数第 t 行取到结尾"。
+        # 裁出来的是【新 list + 新张量视图】，尾段元数据不共享早层的对象。
         full_masks = self.forward_metadata.candidate_metadata
         if isinstance(full_masks, CandidateMasks) and (
             full_masks.request_masks is not None
             or full_masks.request_block_ids is not None
         ):
             tail_metadata.candidate_metadata = CandidateMasks(
+                # 只有真的提供了 masks 才处理，否则保持 None（两端都判 None）
                 request_masks=(
                     [
                         mask[mask.shape[0] - t :]
@@ -2203,49 +3453,110 @@ class DeepseekV4AttnBackend(
                     else None
                 ),
             )
+        # ── ⑤ 桥接 sparse top-k 三件套（逐行搬运）─────────────────────────
         # The layers before the switch published top-k into the full metadata's
         # buffers; carry the tail rows into the tail metadata's (padding stays -1).
+        #
+        # 为什么必须搬：晚层里 21/22/23、25/26/27… 这些 Reuse 层【没有 indexer】
+        #   （连模块都没建），它们只能读"最近一个索引层算好的" top-k；
+        #   而那份结果此刻躺在【整批】元数据的 buffer 里（行数 = Σ尾长 之外的全量）。
+        #   不搬的话晚层会按"别的行"的选择去读压缩 KV，页号全错。
+        #
+        # 两个 core 的区别就是"行集合"：
+        #   full_core ← saved[0]，整批（N 行）      ┐ 同一个 ratio 一份 buffer，
+        #   tail_core ← tail_metadata，尾段（t 行）  ┘ 只有行数不同
         full_core = saved[0].core_attn_metadata
         tail_core = tail_metadata.core_attn_metadata
+        # 按压缩比家族遍历（V4.1 是 {1,2}；V4 Pro 是 {4,128}）
         for ratio in tail_core.low_ratios:
+            # 三件套逐个搬，语义见下：page_indices / topk_lengths / raw_indices
             for full_buf, tail_buf in (
                 (
+                    # 选中的物理页号：(行, index_topk) int32
                     full_core.sparse_page_indices(ratio),
                     tail_core.sparse_page_indices(ratio),
                 ),
                 (
+                    # 每行实际有效长度（不足处为 -1）：(行,) int32
                     full_core.sparse_topk_lengths(ratio),
                     tail_core.sparse_topk_lengths(ratio),
                 ),
                 (
+                    # 选中的逻辑下标（请求内压缩位置），workspace 重建用：
+                    # (行, index_topk) int32；仅 prefill 有
                     full_core.sparse_raw_indices(ratio),
                     tail_core.sparse_raw_indices(ratio),
                 ),
             ):
+                # 任一端为 None 就跳过：某家族可能只有其中几种（例如 decode 没有 raw）
                 if full_buf is None or tail_buf is None:
                     continue
+                # real_rows 就是一次【按行 gather】：
+                #     tail.real_rows(full_buf) == full_buf[tail.token_indices]
+                #   （单请求且尾行连续时走切片快路径，见 _tail_rows：
+                #     full_buf[start : start+t]，零拷贝）
+                #   注意拷的是【索引表】，不是 KV 数据本身：
+                #     源 = 整批元数据里早层算好的 top-k 结果（N 行）
+                #     目标 = 尾段元数据里的同类表（t 行）
+                #   值（物理 slot / 逻辑下标）在两个对象里通用，因为它们指向
+                #   同一个 KV 池 —— 所以只需要换行，不需要重新映射值。
                 rows = tail.real_rows(full_buf)
+                # 等价于：tail_buf[:t] = full_buf[token_indices]
+                #   只写前 t 行；后面的位置【保持初始 -1】
+                #   -1 = 无效哨兵，kernel 遇到就跳过，所以不需要清零
+                #   量级（t=165, index_topk=512）：
+                #     page_indices / raw_indices : 165×512×4B ≈ 338 KB
+                #     topk_lengths               : 165×4B     ≈ 0.7 KB
                 tail_buf[: rows.shape[0]].copy_(rows)
+        # ── ⑥ 换指针：从这一刻起，所有 self.forward_metadata 的读者看到的
+        #        都是尾段那份（行数 = 尾行数）。这是"切换"的实质动作。
         self.forward_metadata = tail_metadata
+        # ── ⑦ encoder SWA replay 的环形缓冲：换布局（不是还原型状态）──────
+        #   request_window 模式把每请求的 SWA 做成固定 ring，
+        #   write_loc 的有效性依赖"当前生效的是哪个 layout"，所以必须 activate。
+        #   非 encoder replay 时它是 None，跳过。
         if self.token_to_kv_pool.request_window is not None:
             self.token_to_kv_pool.request_window.activate(
                 tail_core.request_window_layout
             )
+        # ── ⑧ CP：换成本 rank 尾段的切分信息 ─────────────────────────────
+        #   attn_cp_metadata 决定 all-gather 的形状与 gather_index，
+        #   尾段各 rank 行数不同（还有私有空白行），必须用自己那份。
+        #   local_dp_buffer_len 跟着换成"Σ per_rank_actual_token"（= cp_size×max_local），
+        #   因为 dp_gather / _mask_dp_pad_topk_ids 都按它算缓冲尺寸。
         if tail.cp_metadata is not None:
             forward_batch.attn_cp_metadata = tail.cp_metadata
             set_local_dp_buffer_len(sum(tail.cp_metadata.per_rank_actual_token))
+        # ── ⑨ LayerSplit：作废本批选页缓存 ──────────────────────────────
+        # The LayerSplit read pages are cached per batch from the full extend's
+        # indices; the tail reads other rows, so pick them again.
+        #   第 1 轮选页（active_pages_for_indices）的结果按【整批行】缓存，
+        #   尾段读的是另外的行 → 缓存直接失效，下次 prefetch 会重算。
         if is_cp_cache_layer_split_deepseek_v4_pool(self.token_to_kv_pool):
-            # The LayerSplit read pages are cached per batch from the full extend's
-            # indices; the tail reads other rows, so pick them again.
             self.token_to_kv_pool.reset_batch_active_pages()
+        # ── ⑩ 把现场交给调用方，退出时由 exit_late_layer_tail 还原 ①②────
         return saved
 
     def exit_late_layer_tail(self, saved: tuple, forward_batch: ForwardBatch) -> None:
+        """把 enter_late_layer_tail 改掉的三样状态换回去（尾段算完之后）。
+
+        注意"只还原三样"不是漏了：
+          · forward_metadata / attn_cp_metadata / local_dp_buffer_len
+              → 必须还原（整批视图要继续用于 logits 与后续批）
+          · request_window 的 layout、LayerSplit 的选页缓存
+              → 【不需要还原】：它们不是"上次的值更好"，而是每次进入时重新
+                activate / reset 一次即可，还原反而会有陈旧值风险。
+        """
+        # 解包顺序必须与 enter 里组包顺序一致：
+        #   [0] self.forward_metadata  ← 换回整批那份
+        #   [1] forward_batch.attn_cp_metadata ← 换回整批的 CP 布局
+        #   [2] local_dp_buffer_len    ← 换回整批的行数上界
         (
             self.forward_metadata,
             forward_batch.attn_cp_metadata,
             local_dp_buffer_len,
         ) = saved
+        # 标量是模块级单例，不在 batch / 后端对象里，所以要单独 set 一次
         set_local_dp_buffer_len(local_dp_buffer_len)
 
     def init_forward_metadata_target_verify(
@@ -2866,6 +4177,19 @@ class DeepseekV4AttnBackend(
         self.forward_metadata = self._build_forward_metadata(forward_batch)
         self.init_forward_metadata_in_graph(forward_batch)
         self.skip_late_layers = self._skips_late_layers(forward_batch)
+        # ★ tail_forward_metadata 的【主来源】：每个 forward 在这里重建一次。
+        #   三个条件必须同时成立，否则置 None（下游就知道这一批没有尾段）：
+        #     · enable_decoder_swa_bounded_replay
+        #         功能开关（来自 exec features），关掉时整条尾段路径不存在
+        #     · forward_mode.is_extend_without_speculative()
+        #         只有真正的 prefill extend 才有"晚层只算尾行"的优化；
+        #         decode / target_verify / draft_extend 都不适用
+        #     · not skip_late_layers
+        #         mid-chunk（每个请求在这个 chunk 之后仍有 ≥ SWA_WINDOW 个
+        #         prompt token）时，晚层算出来的行没人读，直接不跑晚层，
+        #         自然也不需要尾段元数据
+        #   注意 ② 阶段 CP 还没切分，所以这里建的是【整批】版本；
+        #   CP 生效时下游会用 convert_late_layer_tail_to_hcu_cp 再转一次。
         self.tail_forward_metadata = (
             self._build_late_layer_tail_metadata(forward_batch)
             if self.enable_decoder_swa_bounded_replay
@@ -2924,6 +4248,31 @@ class DeepseekV4AttnBackend(
         *,
         num_qo_tokens: int,
     ) -> SparsePrefillChunkCache:
+        """建"本 chunk 的读地址表"——不算 top-k、不搬 KV、不反量化。
+
+        骨架（详细版见 docs/dsv41_forward_skeleton.html 五·5）：
+          ⓪ 取几何量：seq_lens / extend_seq_lens（尾段用 tail 那套）
+                       query_pos = seq_lens_casual[:num_qo] − 1
+                         · CP(HCU) → build_cp_sparse_query_metadata 重算 + real_query_lens
+                         · request_window → 用 layout.pos
+                       query_lens = 每请求的 query 行数（CP 下是本 rank 交错份额）
+          ① query_start_loc = cumsum(query_lens)              每请求的行区间
+          ② build_swa_token_ids → swa_token_ids / first_pos / gather_lens / offsets
+               swa_token_ids: [total_swa] 每行【整段窗口】的 SWA 池行号（非 top-k）
+               total_swa = Σ min(seq, extend + SWA_WINDOW − 1)
+          ③ 组装 SparsePrefillChunkCache（纯几何，无 KV 值）
+          ④ 预算 c0：combine_topk_swa_indices(topk=0) → ratio 0 层的最终读集合
+                     （输入 chunk-invariant，算一次 40 层复用）
+        懒算（第一次 ensure_compressed(ratio)）：
+          ⑤ c_max = max(max_seq_len // ratio, 1)；查页表把压缩域【全集】的
+             逻辑位置翻成物理 slot → flat_token_ids，并给出 workspace 的
+             compressed_base / swa_base
+
+        ★ 为什么必须给"全集"而不是 top-k：挑选要求先给全部候选打分，打分要求
+          先反量化全部，反量化要求先搬全部页 —— 只搬选中页会构成循环依赖。
+        ★ HCU 上不会被调用（入口 _forward_prefill_sparse 被 `if not _is_hcu` 挡住），
+          所以 sparse_prefill_cache 恒为 None（见调用方 maybe_prefetch_* 的注释）。
+        """
         seq_lens_cpu = forward_batch.seq_lens_cpu
         assert seq_lens_cpu is not None
         # Decoder tails require explicit SWA indices to exclude unwritten history.
@@ -3299,6 +4648,66 @@ class DeepseekV4AttnBackend(
         run_indexer: bool = True,
     ) -> None:
         """Runs on every ratio 1/2 layer before its attention."""
+        # ==================================================================
+        # V4.1 ratio 1/2（C1/C2）source 层的统一入口：attention 之前跑两件事
+        #
+        #   ① compressor：x → 投影 → (ratio=2 时成对池化) → 写 C1/C2 KV 池
+        #   ② indexer   ：x / q_lora → 打分 → top-k 选块 → 写 sparse page/raw 索引
+        #   两者都只是"生产者"：产物由随后的 attention 读，本函数不返回任何东西。
+        #
+        # ── 谁调本函数（自顶向下；行号在 models/deepseek_v4.py）────────────
+        #   MqaAttentionBase.forward()                                    :2849
+        #   ├─ 块 6 prepare 三分支（互斥，见 :2849 的块 2 说明）
+        #   │   ├─ enable_multi_stream :2923 → _forward_prepare_multi_stream :1725
+        #   │   │                             ratio 0/4/128 专用，不碰本函数
+        #   │   ├─ low_ratio_multi_stream :2962
+        #   │   │      → _forward_prepare_low_ratio_multi_stream :1789
+        #   │   │        ├─ :1815  run_indexer=False     只跑 compressor（旁路流）
+        #   │   │        └─ :1834  run_compressor=False  只跑 indexer（旁路流）
+        #   │   └─ else → _forward_prepare :2105
+        #   │             ★ HCU 上 V4.1 Flash 的所有层都落这一支（见块 2 的逐条分析）
+        #   └─ 块 3 C1/C2 source 层 :2699（compress_ratio in (1,2) 且本层有模块）
+        #       ├─ BCG 分支 :2709 → bcg_deepseek_v4_low_ratio_sources
+        #       │                   → deepseek_v4_low_ratio_sources :910
+        #       │                   → get_attn_backend().forward_low_ratio_sources :942
+        #       └─ 其余     :2715 → attn_backend.forward_low_ratio_sources（eager）
+        #
+        #   ★ 为什么"一路到 CP 版本"只可能来自块 3：
+        #     另外两条多流路径与 CP extend 互斥 ——
+        #       · low_ratio_multi_stream 只在 decode / target_verify 成立（:2962），
+        #         而 CP 分支要求 extend（见下 ③）；
+        #       · enable_multi_stream 显式排除 compress_ratio in (1,2)（:2933），
+        #         并且要求 not is_cp_active()。
+        #     ⇒ prefill CP 下的 C1/C2 层，必然从块 3 进本函数 → 命中 ③。
+        #
+        # ── 内部分流（按顺序判断，命中即结束）─────────────────────────────
+        #   ① is_idle()                          → 空闲批，直接返回
+        #   ② encoder_swa_replay                 → 强制 run_compressor=False
+        #        重放只补 SWA KV，压缩状态上一轮已写过；indexer 视开关照跑
+        #   ③ dsa_use_prefill_cp(fb) and is_extend()
+        #        → _forward_low_ratio_sources_cp :4601          【CP 路径】
+        #        ★ 位置在 ④ 之前：只要本批真的在 prefill CP 中，就优先走 CP 版，
+        #          不会被 prefill graph 分支截走。
+        #        dsa_use_prefill_cp 的三个条件（dsa/utils.py:443）：
+        #          attn_cp_metadata 非空 + is_dsa_enable_prefill_cp() +
+        #          effective_forward_mode 是 context_parallel_extend
+        #   ④ is_extend() and _low_ratio_in_prefill_graph()
+        #        → 图内 BCG 路径：
+        #          _bcg_low_ratio_source_projections 先把 q/w/kv(可能 score) 投影
+        #          写进常驻 buffer（_source_projection_buffers），再调
+        #          _low_ratio_compress_torch / _low_ratio_index_topk_captured。
+        #          成立条件 = low_ratio_prefill_graph（dense fp4 indexer + sm100+）
+        #                    且当前真在 breakable cuda graph 内。
+        #   ⑤ 其余（decode / target_verify / eager prefill）
+        #        → _low_ratio_compress :4916（内部再分 decode/verify/fused/torch）
+        #          _low_ratio_index_topk :5315（内部再分 HCU / decode / prefill）
+        #
+        # ── 入参 ─────────────────────────────────────────────────────────
+        #   run_compressor / run_indexer：两个独立开关，供多流路径把两件事拆到
+        #   不同 stream 且不重复执行。块 3 调本函数时不传 kwargs → 两者都是 True。
+        #   x 的"行"语义由调用方决定：块 3 传整批本地行；CP 下 all-gather 在被调
+        #   方内部完成（x 仍是本地行）。
+        # ==================================================================
         if forward_batch.forward_mode.is_idle():
             return
         if forward_batch.encoder_swa_replay:
@@ -3355,29 +4764,158 @@ class DeepseekV4AttnBackend(
     def _forward_low_ratio_sources_cp(
         self, *, layer, x, q_lora, positions, forward_batch, run_compressor, run_indexer
     ) -> None:
-        # Every rank writes the whole prompt's compressed state, scoring its own rows.
+        # 调用者唯一：forward_low_ratio_sources 的 ③ 分支（prefill CP + extend）。
+        #   · 块 3 → 入口 → 这里，调用方不传 kwargs，两个开关都是默认 True；
+        #   · 两条多流入口到不了这里（模式门与 CP extend 互斥，见入口注释）；
+        #   · 单测会直接调本函数，从而绕过入口的 idle / replay / CP 三道门。
+        #
+        # ==================================================================
+        # 一句话职责（原注释：Every rank writes the whole prompt's compressed
+        # state, scoring its own rows.）
+        #   · compressor：把 hidden all-gather 成全序列，再压缩 → 每个 rank 都写
+        #     一份完整的 C1/C2（所以开 CP 不省压缩 KV 显存，省显存靠 LayerSplit）
+        #   · indexer：只对本地那 1/8 query 行打分（x[:num_local]），K 仍是全局的
+        #
+        # 下面把每个量的"公式 + 行序语义"写死。任何 CP gather 优化只要动到其中
+        # 一条，正确性就不成立 —— 汇总见本段末尾的【正确性不变量】。
+        # ==================================================================
+        #
+        # 【量 1】total —— 全局 extend token 数（不含执行 padding）
+        #   HCU  : sum(extend_seq_lens_cpu)
+        #          原因：legacy round-robin 的 attn_cp_metadata 不填 total_seq_lens
+        #   非HCU: int(cp_meta.total_seq_lens)
+        #   ★ 不能写成 x.shape[0] * cp_size：本地行按 max_rank_len 补齐，乘出来会
+        #     把各 rank 的 padding 也算进全局 token 数。
+        #
+        # 【量 2】q_lens_cpu[r] —— 本 rank 在请求 r 上持有多少行
+        #   非 tail:
+        #     q_lens_cpu = interleave_rows_per_request(extend_lens, rank, cp_size)
+        #     对请求 r 的全局区间 [start, end)（start = 前面各请求长度之和）：
+        #       count_r = floor((end-1-rank)/cp_size) - floor((start-1-rank)/cp_size)
+        #     含义：区间内满足 "全局 token index % cp_size == rank" 的行数，
+        #     与模型入口的 cp_round_robin_input_ids（= input_ids[rank::cp_size]）同源。
+        #   tail:
+        #     q_lens_cpu = tail.local_lens_cpu
+        #     尾段是"每请求最后 min(128, extend) 行"，本 rank 占其中 1/cp；
+        #     行号不是简单取模，由 _late_layer_tail_cp_layout 用
+        #     local_index / pad_rows / gather_index 三件套算好。
+        #
+        # 【量 3】num_local = sum(q_lens_cpu)
+        #   = 本 rank 真正持有的行数；x[:num_local] 即本地行，顺序与切分前一致。
+        #
+        # 【量 4】req_global[k] / pos_global[k] —— 全局第 k 行的归属与绝对位置
+        #   非 tail:
+        #     req_global = token_req_indices(fb, num_tokens=total)
+        #                = repeat_interleave(req_pool_indices, extend_seq_lens)
+        #                  （HCU 下 total 恰等于 sum(extend_lens)，不产生补行）
+        #     pos_global = fb.positions[:total]   ← 批级 positions 是【未切分】的
+        #   tail:
+        #     tail.req_global / tail.pos_global，长度 = Σ尾长，行序 = 尾段全局序
+        #   两者长度都必须是 total（tail 下为 Σ尾长），且与 x_global 逐行对应。
+        #
+        # 【量 5】x_global —— gather 后按全局序截断
+        #     x_global = cp_materialize_global_token_order(x)[:total]
+        #   gather 原始输出长度 = cp_size × max_rank_len（rank-major，各 rank 尾部
+        #   带 padding），重排成全局序有两条实现：
+        #     · 常规：view(cp, max_len).transpose(0, 1).reshape  → 交错序
+        #     · tail：output[gather_index]                      → 直接映射到全局尾序
+        #   末尾 [:total] 砍掉 padding。
+        #   ★ 不变量：x_global[k] 就是全局第 k 个 token（请求拼接序、请求内 0..n-1）。
+        #
+        # 【量 6】indexer 侧（全部本地）
+        #     x_local   = x[:num_local]
+        #     pos_local = positions[:num_local]  ← 入参 positions 是【已切分】的本地行
+        #     q_lens    = _low_ratio_hcu_query_lens(...) 或 tensor(q_lens_cpu)
+        #                 （前者是 MQA prep 的 device 版，语义与 q_lens_cpu 相同）
+        #     req_local = repeat_interleave(req_pool_indices, q_lens, num_local)
+        #   req_global 与 req_local 的差别只在行集合（全局 vs 本地），不是两套 id 语义。
+        #
+        # ==================================================================
+        # 【正确性不变量】—— CP gather 优化的红线
+        #   I1 行序：x_global 必须是全局 token 序，不能是 rank-major，也不能是本地序
+        #   I2 对齐：(x_global[k], req_global[k], pos_global[k], c1/c2_out_loc[k],
+        #            raw_out_loc[k]) 五项必须指同一个 token
+        #   I3 邻接：ratio=2 的 _low_ratio_pair_partners 用
+        #              (req[k] == req[k-1]) and (pos[k] == pos[k-1] + 1)
+        #            判断"伙伴在批内"；只有全局序成立。本地 round-robin 下 pos 步长
+        #            = cp_size，判定全假 → 伙伴只能从 ring state 读，而它本轮尚未
+        #            写过 → 成对池化取到旧值/空值。
+        #            ★ I3 约束的是【配对发生的位置】（gather 之后、池化之前），
+        #              与【投影发生的位置】无关：project 是逐 token 的线性变换，
+        #              gather(project(x_local)) == project(gather(x_local))。
+        #              所以"先本地投影、再 gather、再配对"结构上完全等价，安全。
+        #   I4 槽位域：c1_out_loc / c2_out_loc / raw_out_loc 都按【全局 pos】索引，
+        #            长度 = 全局 token 数；raw_out_loc == 0 表示该行是执行 padding。
+        #   I5 本地前缀：x[:num_local] / positions[:num_local] 必须是本 rank 的行，
+        #            且组内顺序与切分前一致（indexer 依赖它 + 全局 K 才能算对 top-k）。
+        #
+        #   因此以下几类"优化"会直接破坏正确性：
+        #     · 只 gather 尾段 / 只 gather 命中页   → 破坏 I1、I2、I4
+        #     · 先本地【池化】再 gather latent      → 破坏 I3：配对跨 rank 边界，
+        #       两半各自在本 rank 上找不到对方，只能回落到 ring state（本轮未写）
+        #       → 静默算错。红线是"配对前必须已 gather"，不是"投影前必须已 gather"。
+        #     · 每个 rank 只提交部分行              → 破坏 I1（行序错位）
+        #     · 用本地 positions 冒充全局 positions → 破坏 I2、I4（RoPE 相位与槽位双错）
+        #     · 把 indexer 的 K 也本地化            → top-k 只在 1/8 KV 上选，漏 key
+        #   以下优化不触碰上述不变量，是安全的：
+        #     · 先本地投影、再 gather 未池化的 (kv, score)（gather 512 维而非 hidden，
+        #       通信量约降 8 倍）；只要配对仍发生在 gather 之后的全序列上，结果与
+        #       现状严格等价。唯一风险是 GEMM 形状变化（M=T vs M=T/8）可能走不同
+        #       kernel 带来舍入差异 → 需用容差对拍，而不是逐位相等。
+        #     · 分块 gather（chunk，只改峰值显存）
+        #     · gather 前做量化传输（精度问题需数值验证，不是结构问题）
+        #     · 把 launch / finish 拆到 comm stream（只改时序，不改行序与对齐）
+        # ==================================================================
+        #
+        # q_lens_cpu 在 bounded replay 下取的是尾段长度（tail.local_lens_cpu），
+        # 因为晚层只处理尾行。
         cp_meta = forward_batch.attn_cp_metadata
         # Legacy HCU round-robin metadata does not populate total_seq_lens.
         # Exclude execution padding from the compressor's request-indexed state.
+        # 【量 1】total = 全局 extend token 数 = sum(extend_seq_lens_cpu)
+        #   · HCU 的 legacy metadata 没有 total_seq_lens，只能自己求和；
+        #   · 非 HCU 用 cp_meta.total_seq_lens（语义相同）。
+        #   这个数同时是 pos_global 的截断长度、c*_out_loc/raw_out_loc 的有效长度；
+        #   ★ 不能用 cp_size * x.shape[0]，那会把 max_rank_len 的补齐行算进来。
         total = (
             sum(_as_int_list(forward_batch.extend_seq_lens_cpu))
             if _is_hcu
             else int(cp_meta.total_seq_lens)
         )
         tail = self.forward_metadata.late_layer_tail
+        # 【量 2 + 量 4】两条分支产出同一组语义，只是行集合不同：
+        #   常规 = 整批全局行序；tail = 尾段全局行序（Σ尾长，按请求分组、组内原序）
         if tail is not None:
+            # tail：行集合是"每请求最后 min(128, extend) 行"的并集。
+            #   local_lens_cpu[r]  = 本 rank 在该请求尾段里的行数
+            #   req_global[k]      = 全局尾段第 k 行的请求号
+            #   pos_global[k]      = 该行的绝对位置
+            #   三者由 _late_layer_tail_cp_layout 依据
+            #   local_index / pad_rows / gather_index 生成，长度 = Σ尾长。
             q_lens_cpu = tail.local_lens_cpu
             req_global, pos_global = tail.req_global, tail.pos_global
         else:
+            # 非 tail：count_r = floor((end-1-rank)/cp) - floor((start-1-rank)/cp)，
+            #   即请求 r 的全局区间 [start, end) 内 index % cp == rank 的行数。
             q_lens_cpu = interleave_rows_per_request(
                 _as_int_list(forward_batch.extend_seq_lens_cpu),
                 get_parallel().attn_cp_rank,
                 get_parallel().attn_cp_size,
             )
+            # req_global = repeat_interleave(req_pool_indices, extend_seq_lens)
+            #   HCU 下 total 恰为 sum(extend_lens)，因此不会给 padding 行补请求号；
+            # pos_global 取【未切分】的批级 positions，长度截到 total。
             req_global = token_req_indices(forward_batch, num_tokens=total)
             pos_global = forward_batch.positions[:total].to(torch.int64)
+        # 【量 3】num_local = Σ 本 rank 每请求行数 = 本 rank 实际持有的行数
         num_local = sum(q_lens_cpu)
         if run_compressor and layer.compressor is not None:
+            # 【量 5】gather 出行序，再按全局 token 数截断：
+            #   原始输出 = cp_size × max_rank_len（rank-major，各 rank 尾部有 padding）
+            #   → 重排成全局序（常规=transpose 交错；tail=output[gather_index]）
+            #   → [:total] 砍掉 padding
+            # ★ I1/I2：此后 x_global[k] 必须与 req_global[k] / pos_global[k] /
+            #   c1|c2_out_loc[k] / raw_out_loc[k] 指同一个 token。
             x_global = cp_materialize_global_token_order(
                 x.contiguous(), forward_batch, torch.cuda.current_stream()
             )[:total]
@@ -3391,46 +4929,82 @@ class DeepseekV4AttnBackend(
                 ),
                 fuse_rope_fq_store=True,
             )
+        # ── ③ indexer 侧：只处理【本 rank 的行】，不做集合通信 ──────────────
+        #   与压缩器的根本区别：
+        #     · 压缩器要【写】全序列的 KV → 必须先 gather 出 x_global；
+        #     · indexer 只【读】自己这些 query 行的 top-k → 本地行就够。
+        #   它读的 index-K 是每 rank 全量副本（ratio 1/2 不走 LS 分片），
+        #   所以整条路径没有跨 rank 依赖。
         if run_indexer and layer.indexer is not None:
+            # 非 HCU（NVIDIA 等）：走通用实现。
+            #   它的寻址基于 page_table（按页读 index-K），所以不需要
+            #   HCU 那套 dense-fp4 / torch 的分支；传完本地行直接 return。
             if not _is_hcu:
                 self._low_ratio_index_topk(
-                    layer, x[:num_local], q_lora[:num_local], None,
-                    positions[:num_local].to(torch.int64), forward_batch,
-                    rows_per_request=q_lens_cpu,
+                    layer,
+                    x[:num_local],                        # hidden 的本地真实行（砍掉 pad）
+                    q_lora[:num_local],                   # q_lora 的本地真实行：query 链的低秩中间量
+                    None,                                 # page_table 由实现内部自建，这里不预传
+                    positions[:num_local].to(torch.int64),  # 本地行的【绝对位置】：给 RoPE 用
+                    forward_batch,
+                    rows_per_request=q_lens_cpu,          # 每请求行数：用来切"请求边界"
                 )
-                return
-            x_local = x[:num_local]
-            q_lora_local = q_lora[:num_local]
-            pos_local = positions[:num_local].to(torch.int64)
+                return                                    # 通用实现已处理完，不走下面的 HCU 分支
+
+            # 【量 6】indexer 只吃本地前缀（I5）：
+            #   x / positions 进来时已经是切分后的本地行，顺序与切分前一致，
+            #   所以 [:num_local] 就是"本 rank 的行集合"，不需要任何重排。
+            #   注意 pos_local 是【本地】位置，绝不能拿去当 pos_global 用（I2/I4）。
+            x_local = x[:num_local]                       # 本 rank 的真实 hidden 行
+            q_lora_local = q_lora[:num_local]             # 对应的 q_lora 行（indexer 的 query 输入）
+            pos_local = positions[:num_local].to(torch.int64)  # 对应的绝对位置（RoPE 相位）
+
+            # 每请求行数的设备端版本：优先用 HCU 的 MQA-prep kernel 直接产出
+            #   （省一次 CPU→GPU 拷贝 + 一次 tensor 构造）；拿不到就回退。
             q_lens = self._low_ratio_hcu_query_lens(
                 forward_batch, pos_local, q_lens_cpu
             )
             if q_lens is None:
+                # 回退：把 CPU 侧的 list 搬上设备。int32 与 kernel 的入参类型一致。
                 q_lens = torch.tensor(q_lens_cpu, dtype=torch.int32, device=x.device)
+
+            # 两条实现，按"是否有 dense fp4 indexer kernel"选：
+            #   有 → extend 专用 kernel（一次算完多个请求的 top-k）
+            #   无 → torch 回退（逐请求循环/向量化实现）
             if self._use_dense_fp4_prefill_indexer(forward_batch):
+                # 专用实现：q_lens 用来在 kernel 内恢复请求边界，
+                #   q_lens_cpu 供 kernel 启动前在 CPU 侧算 grid/offset。
                 self._low_ratio_index_topk_extend(
                     layer,
-                    x_local,
-                    q_lora_local,
-                    pos_local,
+                    x_local,                              # 本地 hidden 行
+                    q_lora_local,                         # 本地 q_lora 行
+                    pos_local,                            # 本地绝对位置
                     forward_batch,
-                    q_lens=q_lens,
-                    q_lens_cpu=q_lens_cpu,
+                    q_lens=q_lens,                        # 设备端每请求行数
+                    q_lens_cpu=q_lens_cpu,                # CPU 端每请求行数（用于 launch 参数）
                 )
             else:
+                # torch 回退：要先把"每请求一个槽位号"展开成"每行一个槽位号"。
                 req_order = forward_batch.req_pool_indices.to(torch.int64)
+                #   repeat_interleave(每请求号, 每请求行数)：
+                #     请求 A 3 行、B 1 行 → [A,A,A,B]
+                #   output_size=num_local 是硬约束：输出长度必须等于真实行数，
+                #     否则会把 pad 行也算进来（q_lens 之和本来就等于 num_local，
+                #     显式给定只是防止异常输入静默扩容）。
                 req_local = torch.repeat_interleave(
                     req_order,
                     q_lens.to(torch.int64),
                     output_size=num_local,
                 )
+                # 逐行实现：req_local 用于按请求取各自的压缩状态/页表，
+                #   req_order 另传一份（请求级），供内部做每请求的循环边界。
                 self._low_ratio_index_topk_torch(
                     layer,
-                    x_local,
-                    q_lora_local,
-                    req_local,
-                    pos_local,
-                    req_order=req_order,
+                    x_local,                              # 本地 hidden 行
+                    q_lora_local,                         # 本地 q_lora 行
+                    req_local,                            # 每行的请求槽位号（长度 = num_local）
+                    pos_local,                            # 每行的绝对位置
+                    req_order=req_order,                  # 每请求槽位号（长度 = bs）
                 )
 
     def _low_ratio_hcu_query_lens(self, forward_batch, pos, q_lens_cpu):
@@ -3753,22 +5327,62 @@ class DeepseekV4AttnBackend(
         self, layer, x, req, pos, projected=None, *, fuse_index_store=False,
         fuse_rope_fq_store=False,
     ) -> None:
+        """C1/C2 的「投影 → 配对 → 池化 → 归一化 → 写入」总入口。
+
+        ==================================================================
+        入参：三个维度的语义，别混
+        ==================================================================
+            x         hidden，【仅当 projected is None 时才被读】。可以是 None。
+            projected 预先算好的 (kv, score)——CP 优化路径在 gather 后传进来：
+                        · C2：kv/score 各 [T, 512]，fp32（fused 时是 [T,1024] 已切开）
+                        · C1：kv=[T, 512]，score=None
+                      传了它就等于告诉本函数"投影已完成，别再碰 x"。
+            req       每行的请求槽位号（长度 = 行数）；C2 配对用它判"同一请求"。
+            pos       每行的位置。★ 它同时决定行数：num_tokens = pos.shape[0]。
+                        · CP 下传 pos_global（gather 后的全序列位置）
+                        · decode 传本地位置（decode 不切 CP）
+            fuse_index_store    写 KV 时顺带写 index-K（只在 owns_k 的层生效）
+            fuse_rope_fq_store  融合 RoPE + fp4 伪量化；也是下面融合池化的前提条件之一
+
+        ==================================================================
+        三条出口
+        ==================================================================
+            ① num_tokens == 0  → 空批，直接返回
+            ② ratio == 1 (C1)  → 无配对、无池化，kv 直接写（组 = 单个 token）
+            ③ ratio == 2 (C2)  → 找配对伙伴 → 池化(+norm) → 按组起点写
+        """
+        # 本层 attention 的元数据：提供 c1_out_loc / c2_out_loc / raw_out_loc
+        #   （写入目标槽位、以及"哪些行是执行 padding"）
         core = self.forward_metadata.core_metadata
+        # 行数只认 pos 的长度：它在 CP 下是全局序、decode 下是本地序，
+        #   两种调用方各自保证长度正确；不能改用 x.shape[0]（可能被 pad 过）。
         num_tokens = pos.shape[0]
+        # 投影只在没预计算时执行。projected 非 None 时 x 完全不被读（可为 None）。
+        #   注意这里先投影再判空：空批时投影是 [0, 5120] 的 GEMM，无副作用。
         kv, score = projected if projected is not None else layer.compressor.project(x)
         if not num_tokens:
+            # 空批（例如某个源层没有分到任何行）：不碰 out_loc，直接返回。
             return
         if layer.compress_ratio == 1:
+            # ── C1（ratio 1）：每 token 一个 latent，没有配对/池化 ──
+            #   kv 就是 [T, 512] 的投影结果（bf16），
+            #   写入时由 _low_ratio_write_group 内部做 finish()（转 bf16 + RMSNorm）。
             self._low_ratio_write_group(
                 layer,
-                kv,
-                core.c1_out_loc[:num_tokens],
-                pos,
-                fuse_index_store=fuse_index_store,
-                fuse_rope_fq_store=fuse_rope_fq_store,
+                kv,                                    # 未归一化的 latent
+                core.c1_out_loc[:num_tokens],          # 每行的目标槽位（C1 一 token 一槽）
+                pos,                                   # 每行自己的位置（group_pos = pos）
+                fuse_index_store=fuse_index_store,     # 顺带写 index-K（owns_k 层）
+                fuse_rope_fq_store=fuse_rope_fq_store, # RoPE + fp4 融合写入
             )
             return
 
+        # ── C2（ratio 2）：每 2 个 token 池化成 1 个 latent ──
+        # 第一步：找配对伙伴。返回两个与 kv/score 同形状的张量：
+        #   · 伙伴在本批内（相邻行且 req/pos 连续）→ 取上一行（roll）
+        #   · 否则（段首、或跨 chunk）→ 从 ring state（compress_state）取
+        # pad 掩码 = "该行是执行 padding"：pad 行不参与配对判断，
+        #   用 raw_out_loc == 0 来识别（0 号槽是专门的 dummy 槽）。
         partner_kv, partner_score = self._low_ratio_pair_partners(
             layer_id=layer.layer_id,
             kv=kv,
@@ -3777,7 +5391,19 @@ class DeepseekV4AttnBackend(
             pos=pos,
             pad=core.raw_out_loc[:num_tokens] == 0,
         )
+        # 融合池化的产物（已做 RMSNorm）；None 表示走了下面的 torch 回退。
         normalized_latent = None
+        # ── 融合池化 vs torch 池化：10 个前置条件，全满足才融合 ──
+        #   ① fuse_rope_fq_store：调用方已声明要融合写入（与下面写入侧配套）
+        #   ② _is_hcu：lightop 的 dsv41_pool_pairs_norm 只有 HCU 有
+        #   ③ attn_cp_size > 1：这是 CP 路径的优化，单卡不走
+        #   ④ SGLANG_HCU_OPT_DSV41_CP_POOL_NORM：开关（默认开）
+        #   ⑤ kv.is_cuda：kernel 只吃设备张量
+        #   ⑥ kv.dtype == fp32：融合 kernel 在 fp32 上做 softmax/加权
+        #   ⑦ kv.shape[-1] == 512：kernel 写死了 head_dim=512
+        #   ⑧ kv.stride(-1) == 1：要求最后一维连续（gather 后切片仍满足）
+        #   ⑨ norm.weight 是 fp32/bf16：kernel 的模板只实例化了这两种
+        #   ⑩ norm.weight 连续：kernel 按连续读
         if (
             fuse_rope_fq_store
             and _is_hcu
@@ -3791,19 +5417,37 @@ class DeepseekV4AttnBackend(
             and layer.compressor.norm.weight.is_contiguous()
             and _get_cp_pool_pairs_norm() is not None
         ):
+            # 一个 kernel 完成：逐通道 softmax 加权池化 + RMSNorm
+            #   α[t][d] = softmax_t(score)，out[d] = norm(Σ α·kv)
+            #   省掉池化与 norm 之间的中间张量（[T, 512] 的 fp32 往返）
             normalized_latent = _get_cp_pool_pairs_norm()(
                 partner_kv, kv, partner_score, score,
                 layer.compressor.norm.weight, layer.compressor.norm.eps,
             )
+            # 融合路径下 pooled 不再使用（结果在 normalized_latent 里）
             pooled = None
         else:
+            # torch 回退：先 stack 成 [n, 2, D]（2 = 伙伴/自己），
+            #   再由 pool_pairs 在 dim=1 上 softmax + 加权求和 → [n, D]
+            #   注意这里【只池化、不 norm】，norm 由写入侧的 finish() 完成。
             pooled = layer.compressor.pool_pairs(
                 torch.stack([partner_kv, kv], dim=1),
                 torch.stack([partner_score, score], dim=1),
             )
+        # 组位置：同一对的 2 个 token 要用【组起点】的位置，
+        #   因为池化后只落一个槽、只加一次 RoPE。
+        #   pos 奇数 → pos-1；偶数 → pos 自己。
         group_pos = torch.where(pos % 2 == 1, pos - 1, pos)
+        # C2 的写入槽位：同一对的 2 行会拿到【同一个】槽位；
+        #   负值表示该行没有有效槽（未配对 / 被丢弃）。
         out_loc = core.c2_out_loc[:num_tokens]
+        # 负数槽位统一改成 0（dummy 槽）：这些行仍会写进去，但不会被任何 query 读到，
+        #   这样 kernel 不需要处理"无效索引"的边界分支。
         slots = torch.where(out_loc >= 0, out_loc, torch.zeros_like(out_loc))
+        # 写入：pooled 与 normalized_latent 二选一（另一个是 None）：
+        #   · pooled 非 None      → 内部 compressor.finish(pooled) 做 bf16 + RMSNorm
+        #   · normalized_latent   → 已归一化，直接进 RoPE + 量化
+        # 组位置 group_pos 决定 RoPE 相位与写入槽（同一对共用一个）。
         self._low_ratio_write_group(
             layer, pooled, slots, group_pos, fuse_index_store=fuse_index_store,
             fuse_rope_fq_store=fuse_rope_fq_store,
@@ -5049,7 +6693,39 @@ class DeepseekV4AttnBackend(
 
     def get_swa_out_cache_loc(self, forward_batch: ForwardBatch) -> torch.Tensor:
         """Idle always re-translates at store time: its metadata may be stale, and
-        translating the zero-padded out_cache_loc writes to the dummy slot."""
+        translating the zero-padded out_cache_loc writes to the dummy slot.
+
+        ==================================================================
+        写 SWA KV 时的"目标 slot 从哪来" —— 三分支，优先级从上到下
+        ==================================================================
+        ① request_window 模式（encoder SWA replay）
+             self.token_to_kv_pool.request_window is not None
+             → 用 request_window_layout.write_loc
+               它已经是"请求私有环形缓冲"的行号（history_rows + offset），
+               不属于 full 池的 slot 空间，所以【不能也不需要】再翻译。
+               顺便 activate(layout)：把当前 layout 绑定到 window，
+               因为 write_loc 的有效性依赖"哪一个 layout 生效"。
+
+        ② 尾段（decoder SWA bounded replay）
+             metadata.late_layer_tail is not None
+             → 用 tail 自己那份 swa_out_cache_loc
+               原因：晚层的 q 行只是整个 extend 的一个子集（每请求最后 128 行），
+               若沿用 forward_batch.out_cache_loc，长度就是整批、对不上。
+
+        ③ 常规路径
+             优先用元数据里缓存的 core.swa_out_cache_loc
+               （init_forward_metadata_prefill 里已经翻译好的那份）；
+             但三个前提任一不满足就现场重翻：
+               · cached is None（没建过，例如 idle 批）
+               · 是 idle 批（元数据可能是旧的，且 out_cache_loc 是零填充，
+                 翻译后会写到 dummy slot）
+               · cached 长度与 out_cache_loc 不一致（批大小变了）
+
+        写到哪：调用方（MQALayer._forward_prepare 的融合分支 / store_cache）
+        把它作为 swa_loc 传给 fused_qk_norm_rope_swa_store，由 kernel 直接
+        按行号写 SWA 池 —— 所以这个张量就是"每一行 K/V 该落哪个 slot"。
+        ==================================================================
+        """
         metadata = self.forward_metadata
         if self.token_to_kv_pool.request_window is not None:
             layout = metadata.core_attn_metadata.request_window_layout

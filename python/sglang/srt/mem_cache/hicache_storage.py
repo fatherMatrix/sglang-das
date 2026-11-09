@@ -122,7 +122,30 @@ class PoolTransfer:
 
 @dataclass(frozen=True)
 class SidecarPoolSpec:
-    """Pool whose transfer indices are reused from one real source pool."""
+    """Pool whose transfer indices are reused from one real source pool.
+
+    ★ 什么是 sidecar（"边车"）：**没有自己的分配器、借用别的池的索引**的池。
+      比喻：主 KV 是摩托车，sidecar 是挂在旁边的边车 —— 主车去哪它去哪，
+      自己不发号。
+
+      DSV4 / V4.1 上的 sidecar 有三类（见 hybrid_pool_assembler:1837-1854）：
+
+        ┌ 压缩 KV      C1 / C2（V4.1）、C4 / C4_ROPE / C128 / C128_ROPE（V4）
+        │ indexer      C1_INDEXER(_SCALE) / C2_* / C4_*
+        └ state        C4_STATE / C4_INDEXER_STATE / C128_STATE
+
+      索引来源：
+        · 压缩 KV + indexer → PoolName.KV  （页号 = 主 full slot // ratio）
+        · 各种 state        → PoolName.SWA （页号 = SWA 槽 // ...）
+
+      ★ 正因为"页号是从主池派生的"，它们**不能被单独 rebind**：
+        checkpoint_into_tree ⑩ 会把 req_to_token 改绑到树上的 canonical locs
+        （去重），而 sidecar 池里的数据仍是按【写入时的旧 slot】派生的
+        → 主 KV 换页后，sidecar 的页号不再对应 → 备份/回载/attention 读到错页。
+        这就是 DSV4 decode 侧"compressed sidecars are not yet safe to reinsert"
+        的根源（disaggregation/decode.py:2812-2820），也是 prompt 捐赠要
+        force_radix_leaf_creation=True（新开叶子、不合并进已有节点）的原因。
+    """
 
     pool_name: PoolName
     indices_from_pool: PoolName

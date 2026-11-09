@@ -4708,10 +4708,18 @@ class DeepseekV4AttnBackend(
         #   x 的"行"语义由调用方决定：块 3 传整批本地行；CP 下 all-gather 在被调
         #   方内部完成（x 仍是本地行）。
         # ==================================================================
+        # ① 空闲批（PD 分离下 P 侧没有活时也会被调一次）：什么都不做，别写任何池
         if forward_batch.forward_mode.is_idle():
             return
+        # ② encoder 的 SWA replay：只补 SWA KV，压缩状态上一轮已写过 → 关掉 compressor
+        #    （indexer 不受影响，照常由下面的 run_indexer 决定跑不跑）
         if forward_batch.encoder_swa_replay:
             run_compressor = False
+        # ③ 【CP 路径】prefill + CP 同时成立 → 交给 CP 版，且打完就返回
+        #    · dsa_use_prefill_cp 的三个条件：attn_cp_metadata 非空、
+        #      is_dsa_enable_prefill_cp()、effective_forward_mode 是 context_parallel_extend
+        #    · x 进来时是【本 rank 的本地行】，all-gather 在 CP 版内部完成
+        #    · 放在 ④ 之前，避免被 prefill graph 分支截走
         if dsa_use_prefill_cp(forward_batch) and forward_batch.forward_mode.is_extend():
             self._forward_low_ratio_sources_cp(
                 layer=layer,
@@ -4723,6 +4731,8 @@ class DeepseekV4AttnBackend(
                 run_indexer=run_indexer,
             )
             return
+        # ④ 准备两行的"归属"：req[k] = 第 k 行属于哪个请求；pos[k] = 该行的位置
+        #    C2 的配对靠 req/pos 判"伙伴是否在批内"，所以这两个量必须与 x 逐行对齐
         meta = self.forward_metadata
         hoisted_req = getattr(meta, "low_ratio_req_indices", None)
         hoisted_pos = getattr(meta, "low_ratio_pos_i64", None)
@@ -4731,19 +4741,28 @@ class DeepseekV4AttnBackend(
             and hoisted_pos is not None
             and hoisted_pos.shape[0] == positions.shape[0]
         ):
+            # 图捕获场景：metadata 里已 hoist（按 bucket 长度），长度与 positions 对齐才可用；
+            # eager break 时拿到的是 live 行，长度对不上 → 落到 else 现算
             # Bucket-sized under the prefill graph; an eager break sees the
             # live rows only and falls through.
             req, pos = hoisted_req, hoisted_pos
         else:
+            # eager：现算 token→请求 的展开映射（repeat_interleave(req_pool_indices, extend_lens)）
             req = token_req_indices(forward_batch, num_tokens=positions.shape[0])
-            pos = positions
+            pos = positions          # eager 下入参 positions 就是未切分的批级位置
+        # ⑤ 【prefill graph 路径】投影先写进常驻 buffer，再交给 compress —— 注意这里
+        #    projected= 的用法与 CP 优化完全同构（先投影、后压缩），只是没有 gather
         if (
             forward_batch.forward_mode.is_extend()
             and self._low_ratio_in_prefill_graph()
         ):
+            # 取本层形状对应的常驻 buffer（kv / score / q / w），避免图内再分配
             bufs = self._source_projection_buffers(x.shape[0], layer.compress_ratio)
+            # 图内一次性把 compressor 与 indexer 需要的投影全算完（写进 bufs）
             _bcg_low_ratio_source_projections(layer, x, q_lora, pos, bufs)
             if run_compressor and layer.compressor is not None:
+                # 压缩：projected 传进去后，_low_ratio_compress_torch 不再碰 x
+                #   （C2 的配对/池化仍然在它内部、用 req/pos 在【全序列】上做）
                 self._low_ratio_compress_torch(
                     layer,
                     x,
@@ -4754,8 +4773,12 @@ class DeepseekV4AttnBackend(
                     fuse_rope_fq_store=True,
                 )
             if run_indexer and layer.indexer is not None:
+                # indexer：直接用 bufs 里已算好的 q / w 打分，不重复投影
                 self._low_ratio_index_topk_captured(layer, bufs["q"], bufs["w"])
             return
+        # ⑥ 【兜底路径】decode / target_verify / eager prefill（HCU 上 V4.1 的正常层不走这里）
+        #    _low_ratio_compress 内部再按 decode/verify/fused/torch 分流，
+        #    投影由它自己做（x 就是全序列，没有 CP 切分）
         if run_compressor and layer.compressor is not None:
             self._low_ratio_compress(layer, x, req, pos, forward_batch)
         if run_indexer and layer.indexer is not None:
@@ -4910,6 +4933,18 @@ class DeepseekV4AttnBackend(
         # 【量 3】num_local = Σ 本 rank 每请求行数 = 本 rank 实际持有的行数
         num_local = sum(q_lens_cpu)
         if run_compressor and layer.compressor is not None:
+            # ── 【CP gather 优化落点】（2026-11，已实测）──────────────────────
+            #   现状：先 gather hidden（5120 维 bf16 = 10240 B/token）→ compress
+            #         内部再对全序列 project（每个 rank 各算一遍）。
+            #   可改为（与现状严格等价，因为 project 是逐 token 线性）：
+            #     projected = project(x[:num_local])                   # 只算本地 1/8 行
+            #     kv, score = cp_materialize_global_token_order(projected)[:total]
+            #     self._low_ratio_compress_torch(..., projected=(kv, score))
+            #   ★ 只把【投影】提前；【配对】仍必须发生在 gather 之后（见上文 I3）。
+            #   实测收益：单次 CP 源层代价 3.78 → 2.10 ms（−44.5%）；
+            #             端到端 +1.0~1.4%（trace 与 prefill-only 两条独立测量）。
+            #   开关：SGLANG_DSV41_CP_SRC_GATHER_PROJECTED（1=新路径，0=现状）
+            #
             # 【量 5】gather 出行序，再按全局 token 数截断：
             #   原始输出 = cp_size × max_rank_len（rank-major，各 rank 尾部有 padding）
             #   → 重排成全局序（常规=transpose 交错；tail=output[gather_index]）
@@ -5457,32 +5492,75 @@ class DeepseekV4AttnBackend(
     def _low_ratio_pair_partners(
         self, *, layer_id, kv, score, req, pos, pad
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """为 ratio=2（C2）找「每行的前一个 token」的 (kv, score)。
+
+        ==================================================================
+        为什么 C2 需要"前一个 token"
+        ==================================================================
+        C2 是 2:1 压缩：把同一请求里位置 (2m, 2m+1) 两个 token 的【本层投影】
+        合并成一个 C2 条目（池化 + RMSNorm，槽位 = pos >> 1）。
+        所以每一行 k 都要拿到 pos-1 那一行的 (kv, score)。
+
+        ★ 两份输入都是【同一层、同一份投影】的相邻行，
+          与 C1（ratio=1 层）写进 KV 池的内容没有关系：
+          C1/C2 是不同层、不同权重，C2 不从 C1 派生。
+
+        ==================================================================
+        partner 的两个来源（由 in_batch 二选一）
+        ==================================================================
+          ① 批内（in_batch[k] = True）
+             req 相同 且 pos[k] == pos[k-1] + 1 → torch.roll(kv/score, 1)
+             ★ 只有【全局 token 序】下这个判定才成立。CP round-robin 的本地序里
+               相邻行相差 cp_size，判定全假 → 本函数必须在 gather 之后调用
+               （见 _forward_low_ratio_sources_cp 的 I3）。
+
+          ② 跨批 / 跨 chunk（in_batch[k] = False）
+             → 从本层 ring state 读 carried（上一次 forward 写进去的 kv/score）
+             ★ 时间上依赖"上一轮已经写过"，所以本轮必须先读后写。
+
+        ==================================================================
+        本函数同时负责「写回 ring」
+        ==================================================================
+        · 所有读（carried）发生在写（set_state_by_state_loc）之前：
+          同一地址既读又写，顺序错就会把本轮的值当成"前一个 token"。
+        · 只保留每个请求最后 ring_size 行 → 每行写入落在互不相同的活槽位，
+          即使 prefill chunk 比 ring 还长也不会互相覆盖。
+        · CP 下每个 rank 都持有相同的全序列投影 → 各 rank 写进去的内容一致，
+          与旧路径（gather hidden 后各 rank 自己 project）等价。
+        """
+        # 本层私有的压缩状态（按 layer_id 取，不是全局共享）
         state = self.token_to_kv_pool.get_attention_compress_states(layer_id)
-        ring = state.ring_size
-        num_tokens = pos.shape[0]
+        ring = state.ring_size           # 能回看多少个 token（跨 chunk 配对的窗口）
+        num_tokens = pos.shape[0]        # CP 下 = 全局行数；decode 下 = 本地行数
         if not num_tokens:
-            return kv, score
+            return kv, score             # 空批：没有行要配对，也不要写 ring
 
         if _is_hcu and os.environ.get("SGLANG_HCU_OPT_DSV41_PAIR_PARTNERS", "1") == "1":
+            # HCU 快路径：读 partner + 写回 ring 全在 lightop 一个 kernel 里完成，
+            #   语义与下面 torch 版逐行等价；kv_score_buffer.kv_score 就是 ring 本体。
             from lightop.attention import dsv41_pair_partners
 
             return dsv41_pair_partners(
                 kv, score, req, pos, pad, state.kv_score_buffer.kv_score, ring
             )
 
+        # ① 先读：取 pos-1 对应的 ring 槽位（pad 行置 -1 → 读不到，交给 in_batch 兜底）
         read_pos = (pos - 1).masked_fill(pad, -1)
         carried = state.get_state_by_state_loc(
             state.translate_from_req_position_to_state_loc(req, read_pos)
         )
+        # ② 判定"伙伴是否在本批内"：同请求 + 位置连续 + 两行都不是 padding
         in_batch = torch.zeros_like(pad)
         in_batch[1:] = (
             (req[1:] == req[:-1]) & (pos[1:] == pos[:-1] + 1) & ~pad[1:] & ~pad[:-1]
         )
+        # ③ 批内用 roll，批外（跨 chunk）用 carried；两路都是"本层自己的投影"
         partner_kv = torch.where(in_batch[:, None], torch.roll(kv, 1, 0), carried.kv)
         partner_score = torch.where(
             in_batch[:, None], torch.roll(score, 1, 0), carried.score
         )
 
+        # ④ 再写：把本轮 kv/score 落回 ring，供下一次 forward 当 partner 用
         # All reads above precede every write, and keeping only a request's last
         # ring_size rows leaves each write a distinct live slot, even when a
         # prefill chunk is longer than the ring.

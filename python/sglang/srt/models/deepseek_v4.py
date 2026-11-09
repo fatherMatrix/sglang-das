@@ -2103,8 +2103,9 @@ class MQALayer(MqaAttentionBase):
     #   C. HCU 上发起 LayerSplit 预取（与 Q 投影重叠）—— 块 4
     #   D. 返回 (q, kv)：kv 非 None 表示"还没写"，由 backend 在 attention 内写
     #
-    #   ★ 压缩器在 CP 下读的是 all-gather 后的全序列（每个 rank 各写一份完整状态），
-    #     这是"CP 不省 KV"的来源；真正省显存的是 LayerSplit。
+    #   ★ 压缩器在 CP 下读的是 all-gather 后的全序列：
+    #       · 不开 LayerSplit：每个 rank 各写一份完整 KV（CP 本身不省 KV）；
+    #       · 开 LayerSplit ：只有 owner rank 写，其余 rank 读时靠广播（真正省显存）。
     #     而 indexer 只算本地 query 行，才是 CP 提速的主要来源。
     #
     # ==================================================================
@@ -2149,6 +2150,53 @@ class MQALayer(MqaAttentionBase):
         k_rope_out: Optional[torch.Tensor] = None,
         overlap_layer_split_prefetch: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        # ==================================================================
+        # 【CP + LayerSplit 下，四类 KV 谁写、谁存、读要不要通信】
+        #
+        #   前提：attn_cp_size=8 且 --enable-cp-cache-layer-split（PD 分离的 prefill 侧）。
+        #   LS 的分片单位是【连续层区间】，不是 layer_id % cp_size：
+        #     base = N // cp_size, rem = N % cp_size，前 rem 个 rank 各多分 1 层
+        #     （mem_cache/cp_cache_layer_split/utils.py:37-49；
+        #       设计说明 deepseek_v4_layout.py:41-66）
+        #
+        #   ① SWA KV（swa_k）
+        #      写：owner-only —— 5 个写入口都先判 _owns_swa_layer_id(layer_id)，
+        #          非 owner 直接 return（cp_cache_layer_split/deepseek_v4_pool.py:1417/1427/1439/1450/1466）。
+        #          所以本函数照常产出 kv、backend 照常调 store_cache，靠池里 early-return 兜住。
+        #      读：要两轮通信 —— ① 页集合并集 all-reduce（staging.py:48-58）
+        #                          ② owner 紧凑拷贝进 staging + pynccl.broadcast（pool.py:619-648）
+        #      存：只有 owner 持久保存；其它 rank 只有 staging 临时副本。
+        #
+        #   ② C1（ratio=1 层的压缩 KV）
+        #      写：owner-only，但 owner 取的是【源层的 owner】而不是本层层号：
+        #          _owns_core_layer_id(L) → _is_layer_owned(source_layer_of(L))（pool.py:485-489）
+        #          非 owner 的 get_extra_key_buffer_for_write 返回 None（pool.py:1500-1510），
+        #          set_extra_key_buffer 直接 return（pool.py:1542-1556）。
+        #      读：必须广播（prefetch_low_ratio_extra_layer，pool.py:1114-1263 → :1222-1234）。
+        #      注意：非 owner 仍然要算 latent / 写 index-K / 写压缩状态 —— 省的是 KV 本身，不是计算。
+        #
+        #   ③ C2（ratio=2，成对池化后的 KV）
+        #      写：池化结果与 C1 同一套 owner 规则（ratio-2 源层的 owner）。
+        #      特例：配对用的 pending 状态（kv/score 环）在【每个 rank 都全量分配】，
+        #            因为每个 rank 都要用全局行建一份复制的 FP4 indexer cache
+        #            （pool.py:262-266 的注释 + 使用点 deepseek_v4_backend.py:5236-5258）。
+        #            即：配对/池化每 rank 各算一遍，只有落盘结果 owner-only。
+        #      读：同样走广播（ratio 2 走各层重算，不启用 reuse_full_read，见 pool.py:1247-1254）。
+        #
+        #   ④ indexer 的 index-K
+        #      写：每个 rank 全量副本 —— _owns_indexer_kv_layer_id 对 ratio 1/2 恒 True
+        #          （pool.py:494-497），读写直接回落基类，没有任何 owner 判断
+        #          （set_index_k_scale_buffer pool.py:1586-1589）。
+        #      读：纯本地，零集合通信（V4.1 的 ratio 1/2 不走 LS 分片；
+        #          只有 ratio∈{4,128} 的 V4 Pro 路径才把 index-K 也切层，
+        #          那条路才需要 prefetch_index_k_layer → staging 广播）。
+        #      存：所有 rank 都存同一份（按源层号索引，L20..L39 共享 buffer）。
+        #
+        #   一句话对照：
+        #     SWA / C1 / C2 的 KV   → owner 存，读时广播（省显存）
+        #     C2 的配对状态、index-K → 每 rank 全量存（不需要通信，也别去优化成 owner）
+        #     CP 不省 KV；省显存靠 LS，CP 省的是 indexer 的打分行数。
+        # ==================================================================
         # ── 入参：x 是子层输入 [T, H]；x_quant 是上游已量化好的副本（可省一次量化）
         x_linear = x_quant if x_quant is not None else x
         # ── q_a：先压到 q_lora_rank（V4 的 MLA 低秩投影）

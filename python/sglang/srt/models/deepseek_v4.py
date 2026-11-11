@@ -4664,8 +4664,21 @@ class DeepseekV4DecoderLayer(nn.Module):
             #   ★★ 因此本仓（--moe-a2a-backend megamoe）下 _can_fuse_ffn_mhc 恒为 False，
             #      fuse_all_reduce_mhc 也恒为 False → 走 run_moe_post 的普通路径（②），
             #      这条融合只对【非 a2a 的 TP 路径】生效。
-            # 判定②（形状）：can_fuse_all_reduce（mxfp4_flashinfer_trtllm_moe.py:545）
-            #   token 行数在融合 kernel 的上限内；① 已为 False 时它不会被求值。
+            # 判定②（形状）：can_fuse_all_reduce
+            #   → layers/quantization/mxfp4_flashinfer_trtllm_moe.py:545
+            #   它要求「注册过的 push plane」（tp_group.ca_comm）+ num_tokens ≤ 384 +
+            #   fits_push_slot(...)；没有 push plane 时 get_registered_comm 返回 None → False。
+            #   ① 已为 False 时它不会被求值（短路）。
+            #
+            # ★★ 结论（HCU / megamoe 双 False）：
+            #   · megamoe      → get_moe_a2a_backend().is_none() 为 False → ① False
+            #   · HCU(gfx938)  → 没有 CustomAllReduceV2 的 push plane → ② 也会 False
+            #   所以本仓 fuse_all_reduce_mhc 恒 False，_run_moe_ffn_dp_sync 拿到
+            #   return_moe_output=False，run_moe_post（mhc:1100）走最后一行 _post_fusion。
+            #   ★ HCU 上真正的融合在 _post_fusion 里（mhc:1004 起）：当 next.hc.fn_packed
+            #     非空且 bf16 时，改走 mhc_mega_boundary（kernels/ops/layernorm/mhc.py），
+            #     一个 kernel 做 post + 下一层 norm + 量化 + combine —— 与上面这条
+            #     push-plane 融合是【两套不同的实现】，不要混为一谈。
             fuse_all_reduce_mhc = self._can_fuse_ffn_mhc and can_fuse_all_reduce(
                 # token 数在融合 kernel 的上限内才允许融。
                 x.shape[0], self.hc_cfg.hidden
@@ -4690,7 +4703,10 @@ class DeepseekV4DecoderLayer(nn.Module):
             # MoE 已用完输入，立刻放掉：峰值显存少一份 [T, H]。
             del x
             # FFN 的后处理：post 混合 + 可能的 all-reduce 融合（一次 kernel 做完）。
-            #   → mhc.run_moe_post（deepseek_v4_mhc.py:759）
+            #   → mhc.run_moe_post（deepseek_v4_mhc.py:1100）
+            #   三条路：① push-plane 融合（需 CUDA ca_comm，HCU 不通）
+            #            ② MoEOutput 非 deferred → 自己 finalize
+            #            ③ 最后一行 _post_fusion（HCU 走这条，内含 mhc_mega_boundary）
             return mhc.run_moe_post(
                 # 复用同一套混合系数描述（pre 已在 combine 用过）。
                 self.ffn_hc,

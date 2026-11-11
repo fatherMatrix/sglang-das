@@ -485,8 +485,12 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
 
         return should_use_flydsl_mega_moe(moe, hidden_states)
 
+    # ── 闸①：a2a backend 必须是 megamoe（--moe-a2a-backend megamoe）──
+    #   非 megamoe 一律回退到 deepep / normal 路径，与本函数后面的判断无关。
     if not get_moe_a2a_backend().is_megamoe():
         return False
+    # ── 闸②：专家权重是否已按 megamoe 的布局建好 ──
+    #   没建好（例如加载期）就走普通 MoE；建好后 runtime 不能换（见下面的校验）。
     if not is_mega_moe_experts_ready(moe.experts):
         return False
     if _is_hcu:
@@ -498,6 +502,9 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
                 f"built={built_runtime!r}, current={runtime!r}. Restart the "
                 "server after changing SGLANG_HCU_MEGA_MOE_RUNTIME."
             )
+    # ── 图捕获模式：一律走 megamoe，且 W4A8 权重不允许捕获 ──
+    #   mega 的 packed 权重与 padded top-k 行只有它自己能消费，
+    #   回退到普通 MoE 会读到不兼容的布局，所以这里必须返回 True。
     if get_is_capture_mode():
         if getattr(moe.experts, "_mega_moe_hcu_w4a8_weights", False):
             raise RuntimeError("HCU W4A8 MegaMoE requires disabled CUDA graphs")
@@ -505,6 +512,10 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
         # top-k rows; a generic MoE fallback cannot consume these weights.
         return True
 
+    # ── 闸③：token 数上限（P9 那个实验的旋钮）──
+    #   DP attention 下取全局每 rank 最大值（CP prefill 除外，因为 CP 下每 rank 都有全序列）；
+    #   否则用本地 hidden 行数。超过 _mtpr() 就回退到非 megamoe —— 这是「大 chunk 反而更慢」的机制来源。
+    #   _mtpr() = SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK（默认 4096）
     global_num_tokens = get_dp_global_num_tokens()
     if global_num_tokens and not is_dsa_enable_prefill_cp():
         max_tokens_per_rank = max(global_num_tokens)

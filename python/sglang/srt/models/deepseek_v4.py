@@ -4603,82 +4603,81 @@ class DeepseekV4DecoderLayer(nn.Module):
 
         def run_ffn_hc(state: mhc.HcState) -> mhc.HcState:
             """第二个子层：combine(pre) → MoE → post（给下一层留 pre）。"""
-            # self.ffn_hc：FFN 子层的 mHC 描述（pre/post 混合系数 + norm）。
-            #   没配它说明这层 FFN 不走 mHC（例如 dense 层走了别的路径），不该进来。
+            # ffn_hc 是 FFN 子层的 mHC 描述（pre/post 混合系数 + norm）。
+            #   类型 → mhc.HcSubLayer（deepseek_v4_mhc.py:71）
+            #   没有它说明这层 FFN 不走 mHC，不该进这个函数。
             assert self.ffn_hc is not None
-            # 4 条残差流 [T, hc_mult, H]。末尾的 run_moe_post 要拿它做混合，
-            #   所以先取出来 —— 下面的 state.release() 会把它从 state 上摘掉。
+            # 4 条残差流 [T, hc_mult, H]，字段来自 mhc.HcState（deepseek_v4_mhc.py:130）。
+            #   末尾 post 要做混合；且下面 release 之后 state 上就取不到了，先存一份。
             residual = state.residual
-            # 让旁路流从当前流"接管"（stats_stream.wait_stream(当前流)）：
-            #   之后 triplet（pre/post/comb 系数）的计算在旁路流上跑，与下面的 MoE 并行，
-            #   主流程不必等它算完。stats_stream 为 None 时是空操作（单流回退）。
-            # FFN 的输入 = norm(Σ_k pre[k] · R[k])。
-            #   ★ 可短路：若上一层的 post 已经为下一层预计算好（留下 HcNormed 或
-            #     HcQuantized），这里直接复用那份结果，不再重算混合 + norm。
+            # 上一层的 post 可能已把 triplet（pre/post/comb 系数）算好、塞进 state.stats
+            #   （Mega mHC 边界的产物，字段定义见 HcState / deepseek_v4_mhc.py:130）。
+            #   有就复用，省一次 stats 计算。
             precomputed = state.stats
+            # 只有没被预计算时，才 fork 旁路流。
+            #   → mhc.fork_stats_stream（deepseek_v4_mhc.py:403）：
+            #     内部 stats_stream.wait_stream(当前流)，之后 triplet 在 side stream 上算，
+            #     与下面的 MoE 并行；stats_stream=None 时空操作。
             if precomputed is None:
                 mhc.fork_stats_stream(stats_stream)
+            # FFN 输入 = norm(Σ_k pre[k] · R[k])。
+            #   → mhc.combine（deepseek_v4_mhc.py:410）：
+            #     签名 combine(hc: HcSubLayer, state: HcState, quantized=None)
+            #     内部先看 state.input 是否已是 HcNormed / HcQuantized，是则直接返回（短路）。
             x = mhc.combine(self.ffn_hc, state)
-            # ↑ 这里没有 quantized 参数：MoE 的入口量化在 _run_moe_ffn_dp_sync 里。
-            # 显式释放 HcState：它可能还持有 residual / input 的引用。
-            #   下面整个 MoE 期间不再需要它，早放掉能少占一份激活显存。
+            # 立刻释放 HcState：它还持有 residual/input 的引用，MoE 期间用不到，
+            #   早放掉能少占一份激活显存。→ HcState.release（同 HcState 定义处，mhc:130）
             state.release()
+            # 清掉局部引用（release 之后它已是空壳），避免后面误用。
             del state
+            # 下一层的"边界"（norm + 残差交接），类型 mhc.HcNextBoundary
+            #   → deepseek_v4_mhc.py:187；由 self.next_boundary 提供（__init__ 里建好）。
+            #   seam_open=False（尾段收窄行集合）时不给 —— next 是按【整批行】预计算的。
             nxt = self.next_boundary if seam_open else None
-            # ↑ seam_open=False 表示"本层之后晚层要收窄成尾段行"：
-            #   此时不要为下一层预算 pre —— 那些行马上就不存在了，
-            #   预算出来也是废的（而且会按错的行数分配缓冲）。
-            # 能否把 MoE 的 post-experts all-reduce 融进后面的 mHC post（一次 kernel 做完）：
-            #   ① _can_fuse_ffn_mhc —— 结构条件（mlp.tp_size==4、非 EP a2a、
-            #      非 shared_expert_tp1、不跳过 post-experts reduce、can_fuse_post(hc_cfg)）
-            #   ② can_fuse_all_reduce(rows, hidden) —— 形状条件（token 数在融合 kernel 上限内）
-            #   两者都满足才融；否则走普通"先 reduce 再 post"。
+            # 融合判定①（结构）：self._can_fuse_ffn_mhc —— 本类在 __init__ 里算好
+            #   （mlp.tp_size==4、非 EP a2a、非 shared_expert_tp1、不跳过 post-experts reduce、
+            #    can_fuse_post(hc_cfg)）。
+            # 融合判定②（形状）：can_fuse_all_reduce
+            #   → mxfp4_flashinfer_trtllm_moe.py:545（本文件 :133 处 import 引入）
             fuse_all_reduce_mhc = self._can_fuse_ffn_mhc and can_fuse_all_reduce(
+                # token 数在融合 kernel 的上限内才允许融。
                 x.shape[0], self.hc_cfg.hidden
             )
-            # 跑 MoE（内部：router topk → LPLB solve → dispatch → experts → combine）。
-            #   参数逐个：
-            #     x                    FFN 的输入（已压成 1 条流）
-            #     input_ids            本 rank 的行（路由用；hash 路由时也用）
-            #     input_ids_global     全局 token id（注意力-DP / CP 下路由需要全局视角）
-            #     return_moe_output    ★ 要融合时【必须】为 True：让 MoE 原样返回 MoEOutput
-            #                          （gemm2_out / expanded_idx / expert_weights / shared），
-            #                          而不是先自己 all-reduce 成 hidden —— 否则 post 那边
-            #                          没东西可融，还会多一次 reduce。
+            # 跑 MoE → 本类 _run_moe_ffn_dp_sync（deepseek_v4.py:3712）
+            #   它内部再调 self.mlp = DeepseekV2MoE.forward（deepseek_v2.py:1142）
+            #   真正的 MoE 链在那边：router → LPLB solve → dispatch → experts → combine。
             y = self._run_moe_ffn_dp_sync(
+                # FFN 的输入（4 条流已压成 1 条）。
                 x,
+                # 本批的 forward_batch（含 CP/DP/TP 元数据）。
                 forward_batch,
+                # 本 rank 的行 id（路由用；hash 路由时也用）。
                 input_ids=input_ids,
+                # 全局 token id（注意力-DP / CP 下路由需要全局视角）。
                 input_ids_global=input_ids_global,
+                # ★ 要融合时必须为 True：让 MoE 原样返回 MoEOutput（gemm2_out /
+                #   expanded_idx / expert_weights / shared），而不是先自己 all-reduce
+                #   成 hidden —— 否则 post 那边没东西可融，还多一次 reduce。
                 return_moe_output=fuse_all_reduce_mhc,
             )
-            # ↑ 【MoE 本体】→ 本类的 _run_moe_ffn_dp_sync（定义在本函数下方）
-            #   它内部按三种角色分流：
-            #     · 路由：gate（hash 路由时用 input_ids_global）
-            #     · 派发：deepep/megamoe 的 dispatch（或 TP-MoE 的 gather）
-            #     · 归约：reduce_results / all-reduce
-            #   return_moe_output=True 时返回 MoEOutput（可能带 deferred finalize），
-            #   把"最终化 + 共享专家相加 + all-reduce"留给 post 的融合 kernel。
             # MoE 已用完输入，立刻放掉：峰值显存少一份 [T, H]。
             del x
-            # FFN 的后处理：post 混合（用上面存的 residual）+ 可能的 all-reduce 融合。
-            #   参数逐个：
-            #     self.ffn_hc        复用同一套混合系数描述（pre 已在 combine 用过）
-            #     y                  两种类型：
-            #                          · Tensor    → 普通路径，自己 finalize 再 reduce
-            #                          · MoEOutput → deferred finalize，交给融合 kernel
-            #     residual           第 2 行存的那份 4 条流（release 之后 state 上已没有）
-            #     stats_stream       旁路流；这里汇合，等 triplet 算完
-            #     next=nxt           可选：把"下一层边界"一并做掉（norm / 量化下一层输入）
-            #     world_size         ★ 是【MoE 的 TP 组】mlp.tp_size，不是 attn 的 tp_size ——
-            #                        all-reduce 要按专家切分的那一组来做
+            # FFN 的后处理：post 混合 + 可能的 all-reduce 融合（一次 kernel 做完）。
+            #   → mhc.run_moe_post（deepseek_v4_mhc.py:759）
             return mhc.run_moe_post(
+                # 复用同一套混合系数描述（pre 已在 combine 用过）。
                 self.ffn_hc,
+                # 两种类型：Tensor → 普通 post；MoEOutput → deferred finalize。
                 y,
+                # 上面存的那份 4 条流（release 之后 state 上已没有）。
                 residual,
+                # 旁路流；这里汇合，等 triplet 算完。
                 stats_stream=stats_stream,
+                # 可选：把"下一层边界"一并做掉（norm / 量化下一层输入）。
                 next=nxt,
+                # ★ 是【MoE 的 TP 组】mlp.tp_size，不是 attn 的 tp_size。
                 world_size=self.mlp.tp_size,
+                # 外面已算好的 triplet；非 None 时 post 直接复用，不再重算。
                 precomputed=precomputed,
             )
             # ↑ 【MoE post】三种走法（新分支加了 Mega mHC 边界）：

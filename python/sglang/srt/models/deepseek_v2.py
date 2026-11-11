@@ -1155,6 +1155,13 @@ class DeepseekV2MoE(nn.Module):
         the V2/V3 layer-boundary handoff."""
         from sglang.srt.layers.moe.mega_moe import forward_mega_moe, should_use_mega_moe
 
+        # ── 四路分派（顺序即优先级，改这里等于改 backend）──────────────────
+        #   ① MegaMoE   ：HCU + a2a=megamoe + 已建 megamoe 权重 + token 数 ≤ 上限
+        #                   → forward_mega_moe（router → LPLB → dispatch → GEMM → combine）
+        #   ② 非 a2a    ：forward_normal_dual_stream / forward_normal（TP 路径）
+        #   ③ a2a(EP)   ：forward_deepep
+        #   ★ ① 的判定在【本函数第一行】，所以只要 megamoe 可用，其它三条都不会走。
+        #   ★ 判定的三道闸在 mega_moe.py:480（含 SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK）。
         if should_use_mega_moe(self, hidden_states):
             if is_in_breakable_cuda_graph():
                 # MegaMoE drives rank-coupled symmetric-buffer collectives whose

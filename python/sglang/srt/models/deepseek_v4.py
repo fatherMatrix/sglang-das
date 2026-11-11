@@ -4613,6 +4613,12 @@ class DeepseekV4DecoderLayer(nn.Module):
             # 上一层的 post 可能已把 triplet（pre/post/comb 系数）算好、塞进 state.stats
             #   （Mega mHC 边界的产物，字段定义见 HcState / deepseek_v4_mhc.py:130）。
             #   有就复用，省一次 stats 计算。
+            #   ┌─ 想看懂 triplet 是什么：    →  deepseek_v4_mhc.py:56   `HcTriplet`
+            #   │     （三组系数的语义 + 谁算/谁存/谁用，都在那段注释里）
+            #   ├─ 想看它怎么算出来：        →  deepseek_v4_mhc.py:244  `mix_stats`
+            #   ├─ 想看它怎么被复用/短路：    →  deepseek_v4_mhc.py:919  `_compute_triplet`
+            #   └─ 想看它存在哪：             →  deepseek_v4_mhc.py:357  `HcState.stats`
+            #         （HcState 类上方另有一张「错位流水 / 六个融合点」总图）
             precomputed = state.stats
             # 只有没被预计算时，才 fork 旁路流。
             #   → mhc.fork_stats_stream（deepseek_v4_mhc.py:709）：

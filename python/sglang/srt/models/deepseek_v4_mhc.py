@@ -280,6 +280,32 @@ _is_gfx95_supported = is_gfx95_supported()
 # What a layer hands this module
 # ---------------------------------------------------------------------------
 
+# ══════════════════════════════════════════════════════════════════════════════
+# ★ HcTriplet = mHC 一次前向要用的三组系数：(pre, post_mix, comb)
+#
+#   名字里的 "triplet" 是三个【语义不同】的混合系数，不是三个同义张量：
+#
+#     pre        残差流 → 子层输入 的加权系数
+#                combine 用它：x = norm(Σ_k pre[k] · R[k])
+#     post_mix   子层输出 → 写回残差 的加权系数
+#                post 用它做外积：post_mix ⊗ y（把一列 y 摊回 hc_mult 条流）
+#     comb       流间混合系数（Sinkhorn 归一后的跨流混合）
+#                post 用它做：R_{k+1} = comb · R_k + post_mix ⊗ y
+#
+#   谁算：mix_stats(hc, residual) —— 本文件 :244，只读 residual、不看子层输出，
+#         所以能提前算（CUDA decode 可挂 side stream；HCU/prefill 在主流程内联，
+#         原因见 deepseek_v4.py:5239 的 hc_stats_stream 构造条件）。
+#   谁存：HcState.stats —— 本文件 :357 的字段。上一层 post 算完塞进去，下一层
+#         直接复用（即 run_ffn_hc 里的 `precomputed = state.stats`，省一次 mix_stats）。
+#   谁用：combine()      :716  （读 pre）
+#         run_attn_post():724  （读 post_mix / comb）
+#         run_moe_post() :759  （读 post_mix / comb）
+#         _compute_triplet():919（产出或复用本元组）
+#
+#   ★ 形状：三个张量的具体排布由 mix_stats / 各 post 的 kernel 约定，未在本文件
+#     用类型表达；按调用处看，前两个是 [T, hc_mult]，comb 参与 "comb · R" 的
+#     流间混合，维数比前两者高一阶。
+# ══════════════════════════════════════════════════════════════════════════════
 HcTriplet = Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
@@ -362,10 +388,13 @@ class HcState(msgspec.Struct):
     `release` must empty a consumed state in every frame that still binds it.
     """
 
-    streams: Union[torch.Tensor, HcPending, None]
-    pre: Optional[torch.Tensor] = None
-    input: Optional[HcPreOutput] = None
+    streams: Union[torch.Tensor, HcPending, None]      # 残差 R，或"还没兑现的 post"（HIP 融合边界）
+    pre: Optional[torch.Tensor] = None                  # 本子层的 pre 系数（combine 用）
+    input: Optional[HcPreOutput] = None                 # 上一层 post 预建好的输入（HcNormed / HcQuantized）
     # FFN coefficients computed from these residual rows by the attention post.
+    # ★ 这就是 HcTriplet（本文件 :56）：attention 的 post 顺手把 FFN 子层的
+    #   (pre, post_mix, comb) 一起算好塞进来，于是 run_ffn_hc 里
+    #   `precomputed = state.stats` 能直接复用，省一次 mix_stats。
     stats: Optional[HcTriplet] = None
 
     def release(self) -> None:

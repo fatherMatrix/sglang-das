@@ -4615,9 +4615,17 @@ class DeepseekV4DecoderLayer(nn.Module):
             #   有就复用，省一次 stats 计算。
             precomputed = state.stats
             # 只有没被预计算时，才 fork 旁路流。
-            #   → mhc.fork_stats_stream（deepseek_v4_mhc.py:403）：
-            #     内部 stats_stream.wait_stream(当前流)，之后 triplet 在 side stream 上算，
-            #     与下面的 MoE 并行；stats_stream=None 时空操作。
+            #   → mhc.fork_stats_stream（deepseek_v4_mhc.py:709）：
+            #     只有 stats_stream 非 None 时才 wait_stream(当前流)，否则空操作。
+            #   ★★ 关键：本仓（HCU）上 stats_stream 恒为 None，所以这里【不 fork】，
+            #     triplet 就在下面主流程里内联算。原因在 deepseek_v4.py:5239 的构造条件：
+            #       device_module.Stream() 只在 _is_cuda
+            #         && (is_blackwell || is_sm90)
+            #         && SGLANG_OPT_USE_MULTI_STREAM_OVERLAP
+            #         && hc_pre_from_prev_sublayer 时为真，否则 None。
+            #   ★ 即使将来在 CUDA 上跑，mhc.use_stats_stream（mhc:537）也只对
+            #     【decode / target_verify】放行 —— prefill 永远不启用旁路流。
+            #   即：注释里“与 MoE 并行”只在 NVIDIA + decode 场景成立。
             if precomputed is None:
                 mhc.fork_stats_stream(stats_stream)
             # FFN 输入 = norm(Σ_k pre[k] · R[k])。

@@ -287,3 +287,6 @@ test-results/
 
 # Internal, non-published docs
 internal-docs/
+
+# ctags 索引（本地生成，约 55MB）
+tags

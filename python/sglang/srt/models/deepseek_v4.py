@@ -4755,16 +4755,49 @@ class DeepseekV4DecoderLayer(nn.Module):
         input_ids_global: Optional[torch.Tensor],
         return_moe_output: bool = False,
     ) -> Union[torch.Tensor, deepseek_v2.MoEOutput]:
+        # ── HCU（本仓）的实际状态：CP=8 + megamoe ⇒ 只走一条直线 ──────────────
+        #   _use_cp                  = True    （dsa_use_prefill_cp）
+        #   _use_tp_moe_gather       = False   （要求 not _use_cp）
+        #   _use_tp_attn_a2a_scatter = False   （要求 not _use_cp）
+        #   _use_reduce_scatterv     = False   （依赖 gather）
+        #   _use_reduce_scatter      = False   （依赖 gather）
+        #   mlp_reduce_scatter       = True    ← CP 下恒 True：MoE 跳过内部 all-reduce
+        #   _do_shared_local         = False   （依赖 gather）
+        #   return_moe_output        = False   ← CP 下恒 False：y 是普通 Tensor
+        #   ⇒ 数据流：hidden 原样进 self.mlp → forward_mega_moe →
+        #             （dispatch 自己 all-to-all）→ GEMM → combine 归约 → 原样返回
+        #   ⇒ 本函数对 HCU 而言几乎只是「设 mlp_reduce_scatter=True 然后调 mlp」，
+        #      不产生任何额外的 gather / reduce_scatter。
+        # ══════════════════════════════════════════════════════════════════════
+        # 本函数回答一个问题：MoE 的输入/输出怎么在 CP / DP / TP 之间流转。
+        # 下面四个开关互斥地决定「通信形态」，任意时刻只有一条路径真的走。
+        #
+        #   CP 激活         → 走 CP 分支（a2a=none 时自己做 gather/reduce_scatter；
+        #                     a2a 非 none 时什么都不做，交给 kernel 的 all-to-all）
+        #   DP-attn + 无 a2a → 走 gather/reduce_scatter（TP-MoE 分片，需跨 rank 汇总）
+        #   DP-attn + 有 a2a → 走 a2a_scatter（先按 attn_tp 切，再让 a2a 送）
+        #   都没有           → 直通，self.mlp 自己处理
+        # ══════════════════════════════════════════════════════════════════════
+        # ① CP 是否激活。★ HCU 用 dsa_use_prefill_cp（DSA 稀疏注意力的 CP 判据），
+        #    其它平台用 is_cp_active。两者不等价：HCU 上只有 prefill 的 DSA 才叫 CP，
+        #    decode 不算（那时 CP 已经退化成 SWA 局部窗口）。
         _use_cp = (
             dsa_use_prefill_cp(forward_batch)
             if _is_hcu
             else is_cp_active(forward_batch)
         )
+        # ② DP-attention + 无 EP（a2a=none）时，每个 rank 只有自己那部分 token，
+        #    但专家是按 TP 切在 intermediate 维上的 → 必须先把 token 聚到全局再算。
+        #    ★ 要求 attn_dp_size > 1：只有 attn 做了 DP 才需要这一步。
         _use_tp_moe_gather = (
             not _use_cp
             and get_parallel().attn_dp_size > 1
             and get_moe_a2a_backend().is_none()
         )
+        # ③ DP-attention + 有 EP（a2a 非 none）时，token 不需要提前聚：
+        #    a2a 的 dispatch 本身就会按专家把 token 发到目标 rank。
+        #    但 attention 是 TP 切的（attention 输出在各 attn_tp rank 上是部分和），
+        #    所以要先按 attn_tp 切分，让后续 all_gather 把各段拼回完整 hidden。
         _use_tp_attn_a2a_scatter = (
             not _use_cp
             and get_parallel().attn_tp_size > 1
@@ -4799,6 +4832,11 @@ class DeepseekV4DecoderLayer(nn.Module):
             and forward_batch.dp_padding_mode.is_max_len()
             and get_parallel().tp_size == get_parallel().attn_dp_size
         )
+        # ④ 告诉 MoE「post-experts 的 all-reduce 由我这边做，你别做」。
+        #    否则会双份求和（reduce_scatter 已经 SUM 过一次）。
+        #    ★★ HCU + megamoe 下：_use_cp=True → 这里【恒为 True】。
+        #       含义：MoE 内部跳过 post-experts all-reduce，
+        #       由 CP 的 combine（a2a 的 combine 已在 kernel 里做了归约）承接。
         mlp_reduce_scatter = (
             _use_cp
             or _use_reduce_scatterv
@@ -4821,11 +4859,20 @@ class DeepseekV4DecoderLayer(nn.Module):
             and getattr(self.mlp, "shared_experts", None) is not None
             and getattr(self.mlp, "_shared_expert_tp1", False)
         )
+        # ══════════════════════════════════════════════════════════════════════
+        # 【分支 A】CP 激活：把 CP 切开的序列重新拼起来
+        # ══════════════════════════════════════════════════════════════════════
         if _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
             if moe_a2a_backend.is_none():
+                # 无 EP：每个 CP rank 只有 1/8 的 token，MoE 必须看全序列 →
+                #   自己 all-gather（interleave 布局，按 token 交错而非按块）。
                 hidden_states = attn_cp_interleave_gather(hidden_states)
             else:
+                # ★★ 本仓走这里（CP + megamoe）：【什么都不做】。
+                #    原因：megamoe 的 dispatch 本身就会跨 rank 按专家 all-to-all，
+                #    它需要的是「本 rank 的局部 token」而不是全局序列 —— 提前 gather
+                #    反而会重复搬运。assert 只做合法性检查，不做数据变换。
                 assert (
                     moe_a2a_backend.is_deepep()
                     or moe_a2a_backend.is_megamoe()
@@ -4863,16 +4910,31 @@ class DeepseekV4DecoderLayer(nn.Module):
             if _use_cp and get_moe_a2a_backend().is_none()
             else nullcontext()
         )
+        # ══════════════════════════════════════════════════════════════════════
+        # 【核心调用】把 hidden 交给 MoE
+        #   · scoped(mlp_reduce_scatter=...) 把「跳过内部 all-reduce」这个约定
+        #     写进 forward context，MoE 内部（DeepseekV2MoE / megamoe）会读它
+        #   · gathered_rows：CP + 无 a2a 时用 _every_row_routed 包一层，
+        #     让 MoE 知道「所有行都是被路由的」；本仓（megamoe）是 nullcontext
+        # ══════════════════════════════════════════════════════════════════════
         with (
             get_forward().scoped(mlp_reduce_scatter=mlp_reduce_scatter),
             gathered_rows,
         ):
+            # ★ return_moe_output 在 CP / gather / a2a_scatter 任一成立时被强制为 False：
+            #   因为那三种情况下 MoE 的输出还要经过本函数后面的 gather/reduce_scatter，
+            #   不能把「未归约的 MoEOutput」直接交给上游 post。
+            #   ⇒ 本仓（CP=True）恒为 False，run_ffn_hc 拿到的 y 是普通 Tensor。
             return_moe_output = (
                 return_moe_output
                 and not _use_cp
                 and not _use_tp_moe_gather
                 and not _use_tp_attn_a2a_scatter
             )
+            # → DeepseekV2MoE.forward（deepseek_v2.py:1142）
+            #   四路分派的第一支就是 should_use_mega_moe（megamoe.py:480）；
+            #   本仓（a2a=megamoe + 权重已建 + token ≤ 4096）走 forward_mega_moe（mega_moe.py:538）：
+            #     router → LPLB solve → dispatch → mega_moe_fp8_kernel_unified → combine
             hidden_states = self.mlp(
                 hidden_states,
                 forward_batch,
@@ -4882,7 +4944,13 @@ class DeepseekV4DecoderLayer(nn.Module):
                 return_moe_output=return_moe_output,
             )
 
+        # ══════════════════════════════════════════════════════════════════════
+        # 【分支 C】MoE 之后：把结果还给本 rank
+        # ══════════════════════════════════════════════════════════════════════
         if _use_cp and get_moe_a2a_backend().is_none():
+            # CP + 无 EP：上面 gather 过，这里做对称的 reduce_scatter
+            #   （求和 + 把本 rank 那段还回来，一次完成）
+            # ★ 本仓（megamoe）不走这里：a2a 的 combine 已经在 kernel 里做完了归约。
             hidden_states = attn_cp_interleave_reduce_scatter(hidden_states)
         elif _use_tp_moe_gather:
             hidden_states, global_hidden_states = (

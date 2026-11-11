@@ -4648,11 +4648,24 @@ class DeepseekV4DecoderLayer(nn.Module):
             #   → deepseek_v4_mhc.py:187；由 self.next_boundary 提供（__init__ 里建好）。
             #   seam_open=False（尾段收窄行集合）时不给 —— next 是按【整批行】预计算的。
             nxt = self.next_boundary if seam_open else None
-            # 融合判定①（结构）：self._can_fuse_ffn_mhc —— 本类在 __init__ 里算好
-            #   （mlp.tp_size==4、非 EP a2a、非 shared_expert_tp1、不跳过 post-experts reduce、
-            #    can_fuse_post(hc_cfg)）。
-            # 融合判定②（形状）：can_fuse_all_reduce
-            #   → mxfp4_flashinfer_trtllm_moe.py:545（本文件 :133 处 import 引入）
+            # ── 融合判定：MoE 的 all-reduce 与 mHC 的 post 能不能合成一个 kernel ──
+            #   融合的是这两件事（本来串行）：
+            #     ① MoE post-experts 的 all-reduce（TP 组内把各 rank 的专家结果求和）
+            #     ② mHC 的 post（把 y 按 post_mix 摊回 hc_mult 条流、与 comb·R 混合）
+            #   合成后 → moe_finalize_all_reduce_mhc_post（mhc 里 :759 起的路径①-a/①-b）
+            #
+            # 判定①（结构）：_can_fuse_ffn_mhc（本类 property，deepseek_v4.py:4453）
+            #   五个条件全真才为 True：
+            #     · self.mlp.tp_size == 4
+            #     · get_moe_a2a_backend().is_none()        ← ★ 我们是 megamoe，这里 False
+            #     · not self.mlp._shared_expert_tp1
+            #     · not should_skip_post_experts_all_reduce(is_tp_path=True)
+            #     · mhc.can_fuse_post(self.hc_cfg)
+            #   ★★ 因此本仓（--moe-a2a-backend megamoe）下 _can_fuse_ffn_mhc 恒为 False，
+            #      fuse_all_reduce_mhc 也恒为 False → 走 run_moe_post 的普通路径（②），
+            #      这条融合只对【非 a2a 的 TP 路径】生效。
+            # 判定②（形状）：can_fuse_all_reduce（mxfp4_flashinfer_trtllm_moe.py:545）
+            #   token 行数在融合 kernel 的上限内；① 已为 False 时它不会被求值。
             fuse_all_reduce_mhc = self._can_fuse_ffn_mhc and can_fuse_all_reduce(
                 # token 数在融合 kernel 的上限内才允许融。
                 x.shape[0], self.hc_cfg.hidden

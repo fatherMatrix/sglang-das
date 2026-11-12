@@ -1070,35 +1070,73 @@ def _post_fusion(
 
 def run_attn_post(
     hc: HcSubLayer,
-    out: Union[torch.Tensor, AttnOutput],
-    residual: torch.Tensor,
+    out: Union[torch.Tensor, AttnOutput],   # AttnOutput = 未归约的 partial（deferred all-reduce）
+    residual: torch.Tensor,                  # 本子层输入时那份 4 条残差流 R_k
     *,
     stats_stream: Optional[torch.cuda.Stream],
-    next: Optional[HcNextBoundary],
+    next: Optional[HcNextBoundary],          # ATTN[i] → FFN[i] 的接缝（= local_boundary）
     world_size: int,
     mode: Optional[ForwardMode] = None,
 ) -> HcState:
     """The attention post. An `AttnOutput` rides the collective kernel (which also
     folds ``next``'s norm); the attention may decline the handover even when asked,
-    so the type is the ground truth."""
+    so the type is the ground truth.
+
+    ★★ 这是 ATTN 子层的「Step 3：post」，它有两个分支，且**返回值里携带下一子层的 pre**：
+
+      ① out 是 AttnOutput（注意力把 all-reduce 交给了 post）
+         → all_reduce_mhc_post_combine_norm：**一个集合通信 kernel** 里做
+             all-reduce（跨 attn_tp 组）
+           + post（R' = comb·R + post_mix ⊗ y）
+           + 下一子层的 combine（norm(Σ pre·R')）
+           + norm（用 next.norm 的权重）
+         返回 HcState(updated, pre, HcNormed(normalized))
+            ← input 非空：下一个子层的 combine 会【短路】
+
+      ② out 是普通 Tensor（注意力自己已归约）
+         → _post_fusion（内含三条进一步的路，见该函数）：
+             Mega 边界（mhc_mega_boundary）> 预量化融合 > 纯 post
+
+    ★ 为什么 `next` 在分支①里是必需的（assert 而不是 if）：
+      那个 kernel 要把「下一子层的 norm」折进去（参数 next.norm.weight /
+      variance_epsilon）。没有 next 就没有 norm 权重，kernel 无法工作。
+      分支②里 next 可以为 None（纯 post 不需要它）。
+
+    ★ 命名陷阱：`next` 是「下一个**子层**」（= 本层的 FFN），
+      不是「下一**层**」。本层 FFN→下一层 ATTN 的接缝是 run_moe_post 的 next。
+
+    ★ HCU / 本仓实际走向：
+      · `AttnOutput` 只在 `fuse_all_reduce_mhc` 为真时产生
+        （deepseek_v4.py 的 run_attn_hc：`_can_fuse_attn_mhc and can_fuse_all_reduce(...)`）
+      · `_can_fuse_attn_mhc` 要求 ca_comm push plane（CUDA），HCU 上没有
+      ⇒ 本仓恒走分支②（普通 Tensor → _post_fusion）。
+    """
     if isinstance(out, AttnOutput):
         from sglang.kernels.ops.communication.all_reduce_mhc import (
             all_reduce_mhc_post_combine_norm,
         )
 
+        # 分支①只能配 AttnOutput：partial 未归约，norm 必须由这个 kernel 折进去
         assert next is not None
+        # triplet 在（可能的）side stream 上发起；本仓 stats_stream 恒 None → 内联算
         pre, post_mix, comb = _compute_triplet(hc, residual, stats_stream)
+        # 一个 kernel：all-reduce + post + 下一个 combine + norm
         _, updated, normalized = all_reduce_mhc_post_combine_norm(
             out.partial,
             residual,
             post_mix,
             comb,
             pre,
-            next.norm.weight,
+            next.norm.weight,               # 下一子层（FFN）input 的 norm 权重
             next.norm.variance_epsilon,
             world_size=world_size,
         )
+        # input=HcNormed(normalized) ⇒ 下一子层 combine 短路，不再重算 norm
+        # pre 放的是【本子层的】pre（给下一子层？见 HcState.pre 的语义注释）
         return HcState(updated, pre, HcNormed(normalized))
+
+    # 分支②：注意力已归约（或本就不需要 all-reduce）→ 交给 _post_fusion
+    #   那里会按 next.hc.fn_packed / next.norm_fusable / mode / dtype 决定能融到第几级
     coefficients = _compute_triplet(hc, residual, stats_stream)
     return _post_fusion(hc, out, residual, coefficients, next, mode)
 

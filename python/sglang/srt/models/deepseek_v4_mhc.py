@@ -389,7 +389,13 @@ class HcState(msgspec.Struct):
     """
 
     streams: Union[torch.Tensor, HcPending, None]      # 残差 R，或"还没兑现的 post"（HIP 融合边界）
-    pre: Optional[torch.Tensor] = None                  # 本子层的 pre 系数（combine 用）
+    # ★★ 语义更正：这不是「本子层」的 pre，而是【上一个子层算好、给本子层 combine 用】的那份。
+    #   错位设计（pre_from_prev=True）下：
+    #     · 上一层 FFN 的 post → 返回 pre = 本层 ATTN 要用的（由 ffn_hc.fn 算）
+    #     · 本层 ATTN 的 post → 返回 pre = 本层 FFN 要用的（由 attn_hc.fn 算）
+    #   ⇒ run_attn_hc / run_ffn_hc 一进来就 `combine(state.pre)`，用的都是【别人的】pre。
+    #   ⇒ 第一个子层 state.pre 为 None，_combine 走「4 行完全相同 ⇒ norm 不变」的等价化简。
+    pre: Optional[torch.Tensor] = None                  # 上一子层算好、给本子层 combine 用
     input: Optional[HcPreOutput] = None                 # 上一层 post 预建好的输入（HcNormed / HcQuantized）
     # FFN coefficients computed from these residual rows by the attention post.
     # ★ 这就是 HcTriplet（本文件 :56）：attention 的 post 顺手把 FFN 子层的

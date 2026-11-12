@@ -4551,14 +4551,46 @@ class DeepseekV4DecoderLayer(nn.Module):
             # ↑ 先把残差取出来单独持有：combine 之后 state 会被 release，
             #   但 post 阶段还要用这份残差。
             quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
-            # ↑ 若注意力吃 MXFP8 的"已打散"输入，combine 时可以顺手量化并
-            #   把 swizzled 版本塞进这个 list，省一次量化 kernel。
+            # ↑ 只有注意力【吃 MXFP8 打散输入】时才给一个空 list（当作输出槽）：
+            #   传进 combine 后，它在 norm 之后顺手量化，把 Mxfp8SwizzledInput
+            #   塞进 quantized[0]；下游 attention 直接用，省一次独立量化 kernel。
+            #
+            # ★★ HCU 上这里【恒为 None】，整条 MXFP8 路径不走：
+            #   accepts_mxfp8_swizzled_input()（v4.py:1547）的唯一判据是
+            #       quant_method.mxfp8_dense_backend in (FLASHINFER_CUTEDSL,
+            #                                            FLASHINFER_CUTLASS)
+            #       and (method.use_mxfp8 or linear.block_fp8_mxfp8_ready)
+            #   而 FLASHINFER_* 是 NVIDIA FlashInfer 的后端，HCU 无实现
+            #   ⇒ 恒 False ⇒ quantized=None ⇒ _combine 里 `quantize=False`，
+            #     norm 只产 bf16 x；attention 侧改用 INT8(hipBLASLt) 自行量化
+            #     （见 806b89bf85 "适配 V4.1 wo_a 与 Markov head 的 INT8 hipBLASLt 投影"）。
+            #   ⇒ 所以下面 combine 的第三个参数在 HCU 上永远是 None。
             mhc.fork_stats_stream(stats_stream)
-            # ↑ 把当前流切到 stats 流（或什么都不做）——必须与 combine 配对使用。
+            # ↑ 【不切流】。它只做一件事（mhc.py:709）：
+            #       if stats_stream is not None:
+            #           stats_stream.wait_stream(torch.cuda.current_stream())
+            #   即让 side stream 从「当前流此刻的位置」往后排，之后 mix_stats
+            #   才能在 side stream 上安全地读 residual。当前流本身不变。
+            #
+            # ★ 真正的切流发生在 mix_stats（mhc.py:585）：
+            #       with torch.cuda.stream(stats_stream):
+            #           coefficients = _mix_stats_impl(hc, x)
+            #   而 combine 内部【从不切流】——与它"配对"的其实是 mix_stats。
+            #
+            # ★★ HCU 上 stats_stream 恒为 None（v4.py:5350 的三元构造要求
+            #     _is_cuda && (is_blackwell || is_sm90)
+            #     && SGLANG_OPT_USE_MULTI_STREAM_OVERLAP && hc_pre_from_prev_sublayer），
+            #   ⇒ fork_stats_stream 是空操作，mix_stats 走内联（不切流），
+            #     triplet 与 combine 都在主计算流上串行。
             x = mhc.combine(self.attn_hc, state, quantized)
             # ↑ 【子层输入】= norm(Σ_k pre[k] * R[k])
             #   入口处有短路：若上一次 post 已经留下了 state.input
             #   （HcQuantized / HcNormed），直接复用，不再重算。
+            #   ★ combine 内部【不切流、不量化】：
+            #     · 短路命中（state.input 是 HcNormed/HcQuantized）→ 直接返回 rows
+            #     · 否则 _combine：hc_combine(pre·R) + norm（或融合版 hc_combine_norm）
+            #     · quantized 非 None 时才在 norm 后追加一次量化（HCU 上为 None，不追加）
+            #   本仓（HCU）：quantized=None；state.input 只有层间/层内 Mega 产过才非空。
             state.release()
             # ↑ 立刻清空 state.streams / pre / input：
             #   残差已被局部变量 residual 别住，这里放手是为了不再"钉住"

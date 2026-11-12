@@ -764,14 +764,46 @@ def combine(
     quantized: Optional[list] = None,
 ) -> torch.Tensor:
     """The sublayer's input: ``norm(sum_k pre[k] * R[k])``, short-circuited by
-    whatever the previous post left in ``state.input``."""
+    whatever the previous post left in ``state.input``.
+
+    ★ 两个短路的来源与语义（这是 Mega 融合的另一半收益，容易只看 kernel 看不到）：
+
+      上一个子层的 post 在【算自己 R' 的同时】，可以把「本子层的 combine + norm
+      (+ 量化)」顺手做掉 —— 因为两者都只依赖同一个新的 R'。做完后：
+        · _post_fusion 的 Mega 分支 → 返回 HcNormed(normalized)   （不量化）
+        · moe_finalize_..._quant   → 返回 HcQuantized(rows, swizzled)（量化）
+      这两者被塞进 HcState.input，本子层就不再重算。
+
+      HcQuantized 分支：rows 是已 norm 的 bf16 行，swizzled 是同一批行的
+        MXFP8 打散版本。这里把 swizzled 追加进调用方传的 quantized list，
+        调用方（run_attn_hc / run_ffn_hc）随后把它作为 x_quant 传给下游投影，
+        于是下游省一次量化 kernel。
+        ★ assert quantized is not None 是【契约检查】：既然上游判定了
+          「下游吃 mxfp8」并产了 HcQuantized，下游就必须提供一个 list 来接。
+          两边的判据是同一次 accepts_mxfp8_swizzled_input() 调用，正常不会失败。
+
+      HcNormed 分支：只有 norm 结果，没有量化 —— 下游自己处理量化
+        （HCU 走 INT8 hipBLASLt，见 run_attn_hc 里 quantized 恒 None 的说明）。
+
+      ★★ 本仓（HCU）实际只会命中 HcNormed：
+        accepts_mxfp8_swizzled_input() 恒 False（要求 FlashInfer 后端），
+        所以上游永远不会产 HcQuantized；而层内/层间 Mega 一旦生效，
+        就会产 HcNormed ⇒ 这里短路命中 ⇒ 省掉 _combine 的两个 kernel
+        （_hc_combine_kernel 64 µs + fused_rms_kernel_opt 63 µs ≈ 127 µs/子层）。
+        未命中（Mega 没生效）时才走下面的 _combine 现算。
+    """
+    # ── 短路 1：上一个 post 已“顺手”完成 norm + 量化 ────────────────────
     shortcut = state.input
     if isinstance(shortcut, HcQuantized):
+        # 若这里失败，说明上游判定了「下游吃 mxfp8」并产了 HcQuantized，
+        # 但调用方没提供 list 来接 —— 两边的 accepts_mxfp8 判据不一致。
         assert quantized is not None
         quantized.append(shortcut.swizzled)
         return shortcut.rows
+    # ── 短路 2：上一个 post 已“顺手”完成 norm（无量化）──────────────────
     if isinstance(shortcut, HcNormed):
         return shortcut.rows
+    # ── 都没有：现算（hc_combine + norm，或融合版 hc_combine_norm）────────
     return _combine(hc, state, quantized)
 
 

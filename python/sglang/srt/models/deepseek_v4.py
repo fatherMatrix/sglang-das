@@ -4545,7 +4545,22 @@ class DeepseekV4DecoderLayer(nn.Module):
             stats_stream = self.hc_stats_stream      # ← HCU 上这里是 None
 
         def run_attn_hc(state: mhc.HcState) -> mhc.HcState:
-            """第一个子层：combine(pre) → 注意力 → post（并预算下一子层的 pre）。"""
+            """第一个子层：combine(pre) → 注意力 → post（并预算下一子层的 pre）。
+
+            ★ 三个算子与本子层的相对位置（P 在 post 里，M 与 attention 并行）：
+
+                R_j ─┬─► C: combine(pre_{j-1}, R_j) → x ──► [ATTENTION] ──► y
+                     │        ↑ 用的是【上一子层】算的 pre            │
+                     └─► M: mix_stats(R_j) ───────────────────────────┴─► P: post(y, R_j)
+                             与 attention 并行（仅 CUDA）                    │
+                             triplet_j = (pre_j, post_j, comb_j)              ├─► R_{j+1}
+                                                                              └─► pre_j （给下一个子层的 C）
+
+                ★ 错位：C 用 pre_{j-1}（上一子层给的），本子层算出的 pre_j 服务下一个子层。
+                ★ 并行前提：M 只读 R_j、不读 y ⇒ 可与 attention 同时跑；
+                  这也是 fork_stats_stream 放在 combine 之前的原因（让 side stream 提前起跑）。
+                ★ HCU：stats_stream 恒 None ⇒ M 不并行，三者严格串行 C → ATTN → M → P。
+            """
             assert self.attn_hc is not None
             residual = state.residual
             # ↑ 先把残差取出来单独持有：combine 之后 state 会被 release，

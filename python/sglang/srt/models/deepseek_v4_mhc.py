@@ -292,15 +292,25 @@ _is_gfx95_supported = is_gfx95_supported()
 #     comb       流间混合系数（Sinkhorn 归一后的跨流混合）
 #                post 用它做：R_{k+1} = comb · R_k + post_mix ⊗ y
 #
-#   谁算：mix_stats(hc, residual) —— 本文件 :244，只读 residual、不看子层输出，
+#   谁算：mix_stats(hc, residual) —— 只读 residual、不看子层输出，
 #         所以能提前算（CUDA decode 可挂 side stream；HCU/prefill 在主流程内联，
-#         原因见 deepseek_v4.py:5239 的 hc_stats_stream 构造条件）。
-#   谁存：HcState.stats —— 本文件 :357 的字段。上一层 post 算完塞进去，下一层
-#         直接复用（即 run_ffn_hc 里的 `precomputed = state.stats`，省一次 mix_stats）。
-#   谁用：combine()      :716  （读 pre）
-#         run_attn_post():724  （读 post_mix / comb）
-#         run_moe_post() :759  （读 post_mix / comb）
-#         _compute_triplet():919（产出或复用本元组）
+#         原因见 deepseek_v4.py 的 hc_stats_stream 构造条件）。
+#   谁存：HcState.stats —— 上一层 post 算完塞进去，下一层直接复用
+#         （run_ffn_hc / run_attn_hc 里的 `precomputed = state.stats`，省一次 mix_stats）。
+#   谁用：combine()                       读 pre
+#         run_attn_post() / run_moe_post() 读 post_mix / comb
+#         _compute_triplet()               产出或复用本元组
+#   （一律用函数名、不写行号：本文件在持续加注释，行号必然漂移。）
+#
+#   ★★ 跨子层归属（错位流水的核心，最容易读错的地方）：
+#      · pre       本子层算出，但由【下一个子层】的 combine 消费   ← 提前一个子层
+#      · post_mix  本子层算出，由【本子层自己的】post 消费
+#      · comb      同上
+#      ⇒ 「M(j) 的 pre 服务 C(j+1)」而「M(j) 的 post_mix/comb 服务 P(j)」。
+#      ⇒ 第一个子层没有"上一个 pre"，_combine 走等价化简
+#         （X_0 的 4 行完全相同 ⇒ norm(A·X_0) ≡ norm(X_0[:,0,:])）。
+#      ⇒ 这也是 mhc_mega_boundary 能把 C(j+1) 与 M(j+1) 塞进 P(j) 的原因：
+#         C(j+1) 用【已有的】pre_j，M(j+1) 算新的，两者都只读 R_{j+1}，互不依赖。
 #
 #   ★ 形状：三个张量的具体排布由 mix_stats / 各 post 的 kernel 约定，未在本文件
 #     用类型表达；按调用处看，前两个是 [T, hc_mult]，comb 参与 "comb · R" 的

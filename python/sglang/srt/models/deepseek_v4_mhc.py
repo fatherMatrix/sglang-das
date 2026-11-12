@@ -785,12 +785,33 @@ def combine(
       HcNormed 分支：只有 norm 结果，没有量化 —— 下游自己处理量化
         （HCU 走 INT8 hipBLASLt，见 run_attn_hc 里 quantized 恒 None 的说明）。
 
-      ★★ 本仓（HCU）实际只会命中 HcNormed：
-        accepts_mxfp8_swizzled_input() 恒 False（要求 FlashInfer 后端），
-        所以上游永远不会产 HcQuantized；而层内/层间 Mega 一旦生效，
-        就会产 HcNormed ⇒ 这里短路命中 ⇒ 省掉 _combine 的两个 kernel
-        （_hc_combine_kernel 64 µs + fused_rms_kernel_opt 63 µs ≈ 127 µs/子层）。
-        未命中（Mega 没生效）时才走下面的 _combine 现算。
+      ★★ 本仓（HCU）当前【两个短路都不命中】—— 这点很容易写错，必须对着条件核：
+
+        产 HcNormed / HcQuantized 的地方只有三处，逐个检查在 HCU 上是否可达：
+
+          ① _post_fusion 的 Mega 分支（本文件 :1084）
+             条件：next_hc.fn_packed is not None
+             ⇒ 需要 deepgemm 提供 mega_mhc / mega_mhc_prepare_fn。
+               实测本机 deepgemm.mega 只导出 mega_moe 那族，
+               没有 mega_mhc ⇒ hcu_mega_mhc_backend() 返回 None
+               ⇒ prepare_hcu_mega_weight 返回 None ⇒ fn_packed=None ⇒ 【不可达】
+
+          ② _post_fusion 的 mhc_post_combine_norm_prefill（本文件 :1109）
+             条件含 get_platform().is_blackwell  ⇒ HCU 上 False ⇒ 【不可达】
+
+          ③ run_attn_post 的 AttnOutput 分支（本文件 :1178）
+             条件：out 是 AttnOutput，即注意力把 all-reduce 交给了 post，
+             需要 _can_fuse_attn_mhc 且 can_fuse_all_reduce() 成功，
+             而后者要求 ca_comm push plane（CUDA CustomAllReduceV2）
+             ⇒ HCU 上 False ⇒ 【不可达】
+
+        ⇒ state.input 恒 None ⇒ 每个子层都走下面的 _combine：
+            _hc_combine_kernel（Triton，64 µs）+ fused_rms_kernel_opt（63 µs）
+            ≈ 127 µs/子层
+
+        ⇒ 想拿到这个短路（省 127 µs），必须先让 ①②③ 之一成立 ——
+          在 HCU 上唯一现实的是 ①（换一个带 mega_mhc 的 deepgemm）。
+          在它成立之前，不要把这个短路算进 Mega 的收益里。
     """
     # ── 短路 1：上一个 post 已“顺手”完成 norm + 量化 ────────────────────
     shortcut = state.input

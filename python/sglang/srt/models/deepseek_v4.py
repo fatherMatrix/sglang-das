@@ -4605,7 +4605,14 @@ class DeepseekV4DecoderLayer(nn.Module):
             #     · 短路命中（state.input 是 HcNormed/HcQuantized）→ 直接返回 rows
             #     · 否则 _combine：hc_combine(pre·R) + norm（或融合版 hc_combine_norm）
             #     · quantized 非 None 时才在 norm 后追加一次量化（HCU 上为 None，不追加）
-            #   本仓（HCU）：quantized=None；state.input 只有层间/层内 Mega 产过才非空。
+            #   本仓（HCU）：
+            #     · quantized 恒 None（MXFP8 判据要求 FlashInfer 后端）
+            #     · state.input 也恒 None —— 三个能产它的分支在这里都不可达
+            #       （Mega 需 deepgemm 有 mega_mhc，实测没有；prefill 融合要求
+            #        is_blackwell；AttnOutput 要求 ca_comm push plane）
+            #     ⇒ combine 每次都走 _combine 现算（≈127 µs/子层）
+            #     ⇒ 想让 combine 短路，先解决其中一条（HCU 上只有"Mega 的
+            #        deepgemm 依赖"是现实路径）
             state.release()
             # ↑ 立刻清空 state.streams / pre / input：
             #   残差已被局部变量 residual 别住，这里放手是为了不再"钉住"

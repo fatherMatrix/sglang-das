@@ -322,12 +322,19 @@ HcTriplet = Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 class HcConfig(NamedTuple):
     """Everything about a layer's mHC that is fixed for the model's lifetime."""
 
+    # 残差流条数 hc_mult（V4.1 = 4）：R 的形状 [T, mult, hidden]
     mult: int
+    # Sinkhorn 归一迭代轮数（config.hc_sinkhorn_iters）：每多一轮，comb 更接近双随机
     sinkhorn_iters: int
+    # Sinkhorn 的数值下限（config.hc_eps）：防除零，作用在 pre/post 的 sigmoid 之后
     eps: float
+    # mix_stats 里 RMS 的 eps（= config.rms_norm_eps），只影响 rsqrt 那一项
     rms_eps: float
+    # 隐藏维（V4.1 = 5120）；与 mult 一起决定 fn 的形状 [24, mult*hidden]
     hidden: int
+    # ★ 错位流水开关：True 时 combine 用【上一子层】算的 pre（V4.1 写死 True）
     pre_from_prev: bool
+    # 是否启用 CP prefill（--enable-prefill-cp）；它会让 norm 融合类分支整体跳过
     cp_prefill: bool
 
 
@@ -335,13 +342,26 @@ class HcSubLayer(NamedTuple):
     """One hyper-connection's fixed material. Holds the layer's Parameters by
     reference; a plain tuple registers nothing, so checkpoint keys stay put."""
 
+    # 该子层共享的静态配置（见 HcConfig）
     cfg: HcConfig
+    # 混合矩阵，形状 [mix_dim=24, mult*hidden]，mix_dim = mult * (2 + mult)
+    #   · 前 mult 行 → pre（残差流 → 子层输入）
+    #   · 中间 mult 行 → post_mix（子层输出 → 写回残差）
+    #   · 后 mult*mult 行 → comb（流间混合，Sinkhorn 归一）
     fn: torch.Tensor
+    # fn 输出（24 维）的缩放，形状 [3]：pre / post / comb 各一个
     scale: torch.Tensor
+    # fn 输出（24 维）的偏置，形状 [mix_dim]；与 scale 一起做 affine
     base: torch.Tensor
+    # 本子层输入用的 RMSNorm（weight + variance_epsilon）；
+    # ★ 它同时是「上一子层 post 想把 norm 折进去」时需要的那个 norm
     norm: RMSNorm
+    # fn 的 tf32 拆分（deepgemm 预归一化路径用）；None 表示该路径不可用
     tf32_parts: Optional[Any] = None
+    # fn 的 bf16 高低位拆分（bf16x3 补偿乘加用）；None 表示不能走 bf16x3
     bf16_parts: Optional[Any] = None
+    # ★ Mega 边界专用的“硬件打包版 fn”（mega_mhc_prepare_fn 产出）；
+    #   None 有两种可能：没打包（非 HCU / 条件不满足）、或打包失败（自动回退）
     fn_packed: Optional[torch.Tensor] = None
 
 
@@ -353,13 +373,18 @@ class HcSubLayer(NamedTuple):
 class HcNormed(NamedTuple):
     """Summed and normed; the sublayer can take these rows as they are."""
 
+    # 已 combine（Σ pre·R）且已过 RMSNorm 的 bf16 行，形状 [T, hidden]；
+    # 下游可直接当子层输入，不必再算 combine+norm
     rows: torch.Tensor
 
 
 class HcQuantized(NamedTuple):
     """Normed, and already swizzled for the sublayer's first projection."""
 
+    # 与 HcNormed.rows 同一批行（已 norm 的 bf16）
     rows: torch.Tensor
+    # 同一批行的 MXFP8 打散版本（128x4 tile），直接喂第一个投影的 GEMM；
+    # ★ 只在 accepts_mxfp8=True（FlashInfer 后端）时才会产生
     swizzled: Mxfp8SwizzledInput
 
 
@@ -384,9 +409,13 @@ class HcPending(NamedTuple):
     counterpart of `HcPreOutput`: the HIP boundary kernel takes both and runs the
     previous post, this triplet and this collapse in one launch."""
 
+    # 子层输出 y（[T, hidden]），还没被 post 处理
     rows: torch.Tensor
+    # post 的基准残差 R（[T, mult, hidden]），即 y 对应的那次子层输入的残差
     residual: torch.Tensor
+    # post_mix 系数（[T, mult]）：把 y 摊回 mult 条流
     post: torch.Tensor
+    # comb 系数（[T, mult, mult]）：流间混合
     comb: torch.Tensor
 
 
@@ -505,9 +534,15 @@ class HcNextBoundary(NamedTuple):
         reduce/sinkhorn 挂在紧随的 RMSNorm launch 上（HcCoefficients）。
     """
 
+    # 下一子层的输入 RMSNorm：上游 kernel 折 norm 时要用它的 weight / variance_epsilon
     norm: RMSNorm
+    # 下一子层是否吃 HcQuantized（normed + 已打散）；True 时上游连量化一起做
     accepts_mxfp8: bool
+    # 这个 norm 折不折得动（make_boundary 的五项检查）；False 时上游只做纯 post
     norm_fusable: bool
+    # ★ 下一子层的完整 HcSubLayer（含 fn / fn_packed / cfg）；
+    #   Mega 边界靠它取「下一子层的混合矩阵」，顺手把下一子层的 triplet 也算出来。
+    #   上游 P4 只给 local_boundary 传了它，next_boundary 留空 ⇒ 层间 Mega 进不去。
     hc: Optional[HcSubLayer] = None
 
 

@@ -1063,18 +1063,65 @@ def prepare_hcu_mega_weight(hc: HcSubLayer, previous: Optional[torch.Tensor]):
 
 def _post_fusion(
     hc: HcSubLayer,
-    y: torch.Tensor,
-    residual: torch.Tensor,
-    coefficients: HcTriplet,
-    next: Optional[HcNextBoundary],
-    mode: Optional[ForwardMode] = None,
+    y: torch.Tensor,                     # 子层输出（attention 或 MoE 的 [T, H]）
+    residual: torch.Tensor,               # 本子层输入时那份 R_k，[T, hc_mult, H]
+    coefficients: HcTriplet,              # (pre, post_mix, comb)，由 _compute_triplet 给出
+    next: Optional[HcNextBoundary],       # 本子层 → 下一子层的接缝
+    mode: Optional[ForwardMode] = None,   # 仅 Mega 分支需要；None 会跳过 Mega
 ) -> HcState:
     """Step 4 without a collective: the wide-tile kernel folds the next combine +
     norm in where it serves this seam, otherwise the pure post runs and the next
-    combine computes itself."""
+    combine computes itself.
+
+    ★ 这是 P 段（post）的「无集合通信」版本 —— 与 all_reduce_mhc_post_combine_norm
+      对称：那个版本把「all-reduce + post + 下一子层 combine + norm」塞进一个
+      集合通信 kernel（需要 ca_comm push plane + AttnOutput），这个版本只做
+      「post 及其可融合的邻居」。
+
+    ★★ 三条路，按门槛从强到弱，命中即 return：
+
+      路径①【Mega 边界】mhc_mega_boundary（deepgemm 提供）
+        门槛 7 条：next.hc 非空 / fn_packed 非空 / mode 非空 /
+                   mode ∈ {extend, decode} / (非 cp_prefill 或 extend 无投机) /
+                   rows > 0 / y 与 residual 同为 bf16
+        做 4 件事（一个 kernel）：
+          ① R' = comb·R_k + post_mix ⊗ y
+          ② x' = norm(Σ pre·R')            ← 注意用的是【本子层的】pre
+          ③ (pre,post,comb)' = fn_next·R'  ← 下一子层的三元组
+          ④ 需要时把 x' 量化（本仓不产量化，见 HcQuantized 的可达性注释）
+        返回 HcState(updated=R', pre=本子层的 pre, input=HcNormed(x'), stats=③)
+          ⇒ input 非空 ⇒ 下一子层 combine 短路（省 _hc_combine + fused_rms）
+          ⇒ stats 非空 ⇒ 下一子层 _compute_triplet 短路（省一次 mix_stats）
+
+      路径②【prefill 宽 tile 融合】mhc_post_combine_norm_prefill
+        门槛 9 条，其中两条最关键：is_blackwell、4096 <= rows <= 65536
+        做 3 件事：post + 下一子层 combine + norm（不产 stats，也不做量化）
+        返回 HcState(updated, pre, HcNormed(normalized))
+          ⇒ input 非空 ⇒ 短路 combine；但 stats 为空 ⇒ 下一子层仍要自己算 triplet
+
+      路径③【纯 post】（兜底）
+        return HcState(post(cfg, y, residual, post_mix, comb), pre)
+          ⇒ input 为空 ⇒ 下一子层 combine 现算（_hc_combine + norm 两个 kernel）
+          ⇒ stats 为空 ⇒ 下一子层 _compute_triplet 现算（mix_stats）
+          ⇒ 三者中唯一「什么都不省」的一条，但永远可用
+
+    ★★ 本仓（HCU）实际走哪条：
+      · 路径①取决于 deepgemm：`-mhc` 布局把 /alexjlzheng/deepgemm-mhc 前置到
+        PYTHONPATH 时可走（实测 mega_mhc / mega_mhc_prepare_fn 都在，且签名含
+        fn_packed、gcnArch=gfx938）；用镜像自带 deepgemm 时 backend=None ⇒ 跳过。
+      · 路径②要求 is_blackwell ⇒ HCU 恒不走。
+      ⇒ 所以在 HCU 上只有①或③，二选一，没有中间态。
+
+    ★ 返回值 HcState 的四个字段（此处是「谁写」的一侧）：
+      streams ← updated（新的 4 条残差流 R'）
+      pre     ← 本子层的 pre（**不是**下一子层的；下一子层的在 stats 里）
+      input   ← HcNormed（仅①②产；③为 None）
+      stats   ← 下一子层的 triplet（仅①产；②③为 None）
+    """
     cfg = hc.cfg
     pre, post_mix, comb = coefficients
     next_hc = next.hc if next is not None else None
+    # ── 路径①：Mega 边界（唯一能同时短路「下一子层 combine」与「下一子层 mix_stats」的）──
     if (
         next_hc is not None
         and next_hc.fn_packed is not None
@@ -1102,7 +1149,9 @@ def _post_fusion(
             next_hc.cfg.sinkhorn_iters,
             fn_packed=next_hc.fn_packed,
         )
+        # input 非空（短路下一子层 combine）+ stats 非空（短路下一子层 mix_stats）
         return HcState(updated, pre, HcNormed(normalized), stats)
+    # ── 路径②：prefill 宽 tile 融合（只短路 combine，不产 stats）──
     if (
         next is not None
         and next.norm_fusable
@@ -1127,7 +1176,11 @@ def _post_fusion(
             next.norm.weight,
             next.norm.variance_epsilon,
         )
+        # input 非空，但 stats 为空 ⇒ 下一子层的 triplet 仍要自己算
         return HcState(updated, pre, HcNormed(normalized))
+    # ── 路径③：纯 post（兜底：不改下一子层任何东西）──
+    #    只算 R' = comb·R_k + post_mix ⊗ y；input / stats 都留空，
+    #    下一子层的 combine 与 mix_stats 各自现算。
     return HcState(post(cfg, y, residual, post_mix, comb), pre)
 
 

@@ -5890,18 +5890,44 @@ class DeepseekV4Model(nn.Module):
                 #   相对千 token 级 prefill（几十 ms）< 1%，decode 步里约 0.5~1%。
                 #   所以准确说法是"没有相对回退"，而不是"没有优化空间"。
                 #
-                # ★ 为什么 HCU 拿不到这条融合（三条硬约束）：
-                #   ① V4.1 用不了通用的跨层 post+pre 融合：
-                #        hc_pre_from_prev_sublayer=True → use_fused_mhc_post_pre
-                #        被显式置 False（pre 已经由上一层顺带算出，语义变了）；
-                #   ② 通用融合在 upstream 就排除了 HCU，注释原话：
-                #        "HCU has no TileLang mHC kernel, so it must never take
-                #         this path."（deepseek_common/amd/deepseek_v4_fused_mhc.py）
-                #   ③ 块 11 这条是 gfx950 专用替代方案，依赖 aiter/ROCm 侧 kernel
-                #        （mhc_post_split_h / hc_boundary_fused_deferred），
-                #        HCU 上没有对应实现 → hc_boundary_fused 恒 False。
-                #   要做的话需要给 HCU 写一个"post 推迟 + 下个边界一起算"的融合
-                #   kernel（HcPending 协议照搬即可），属于待做的优化项。
+                # ★ 为什么 V4.1 拿不到【TileLang 那套】跨层 post+pre 融合：
+                #   ①【真约束，与平台无关】hc_pre_from_prev_sublayer=True
+                #        → 构造时强制 use_fused_mhc_post_pre=False
+                #        （deepseek_v4.py:3821-3827，源码注释原话：
+                #         "The fused post+pre boundary bakes in the
+                #          same-sublayer pre-mix." —— 而 V4.1 的 pre 已由
+                #          上一层顺带算出，没有"同子层 pre"可烘进去）。
+                #        这条只看配置，换什么平台都不成立。
+                #   ②【平台约束，但只针对 TileLang 那一套】
+                #        is_cross_layer_mhc_fusion_enabled() 里有 not is_hcu()，
+                #        上游注释 "HCU has no TileLang mHC kernel"。
+                #        ★ 这句只说明 HCU 没有 TileLang kernel，
+                #          【不等于 HCU 没有 mHC 融合】—— HCU 另有两条路，见下。
+                #
+                # ★ HCU 实际可用的两套融合（都不是 TileLang）：
+                #   A. hc_boundary_fused —— 控制流融合（post 推迟，下个边界一起算）
+                #      实现：kernels/ops/layernorm/mhc_boundary_hip.py（Triton/HIP）
+                #            的 hc_boundary_fused_deferred(...)
+                #      开关：SGLANG_HCU_FUSED_MHC_BOUNDARY=1（默认 0），
+                #            deepseek_v4_hip.py 的判据含 (_is_hcu and env) ⇒ HCU 可开
+                #      范围：fused_boundary_allowed() —— HCU 只允许
+                #            decode / target_verify 且 tail 为空；prefill 仍走 lightop
+                #      ⇒ 它就是"post 推迟 + 下个边界一起算"，HcPending 协议现成
+                #   B. mhc_mega_boundary —— 数据流融合
+                #      （P + 下一子层 C + 下一子层 M 一个 kernel）
+                #      实现：deepgemm 的 mega_mhc / mega_mhc_prepare_fn
+                #            （需把 /alexjlzheng/deepgemm-mhc 前置到 PYTHONPATH；
+                #              实测该前缀下 gcnArch=gfx938、签名含 fn_packed）
+                #      开关：SGLANG_HCU_MEGA_MHC_OPT=1（默认 1）、
+                #            SGLANG_HCU_MEGA_MHC_BACKEND=auto
+                #      范围：prefill + decode 都行，但要求 next.hc.fn_packed 非空
+                #            与 mode 透传（后者即 G3，见 run_moe_post 注释）
+                #
+                # ★ 结论（2026-11-13 修正）：缺的不是"kernel"，而是
+                #   「V4.1 语义不允许 TileLang 那套 post+pre」这一点；
+                #   HCU 的两条替代路径已分别覆盖 decode（A）与 prefill+decode（B）。
+                #   原文写"HCU 上没有对应实现 → hc_boundary_fused 恒 False"是错的：
+                #   hc_boundary_fused_deferred 就在 mhc_boundary_hip.py 里。
                 if fused_boundary and self.layers[i].hc_boundary_fused:
                     state = _hip.forward_layer_fused_boundary(
                         self,

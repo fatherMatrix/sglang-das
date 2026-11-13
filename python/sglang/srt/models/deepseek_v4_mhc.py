@@ -1168,11 +1168,21 @@ def run_attn_post(
     ★ 命名陷阱：`next` 是「下一个**子层**」（= 本层的 FFN），
       不是「下一**层**」。本层 FFN→下一层 ATTN 的接缝是 run_moe_post 的 next。
 
-    ★ HCU / 本仓实际走向：
-      · `AttnOutput` 只在 `fuse_all_reduce_mhc` 为真时产生
-        （deepseek_v4.py 的 run_attn_hc：`_can_fuse_attn_mhc and can_fuse_all_reduce(...)`）
-      · `_can_fuse_attn_mhc` 要求 ca_comm push plane（CUDA），HCU 上没有
+    ★ HCU / 本仓实际走向（三道门，任一不成立即不进分支①）：
+      · `AttnOutput` 只在 `fuse_all_reduce_mhc` 为真时产生，而它是
+          self._can_fuse_attn_mhc and can_fuse_all_reduce(rows, hidden)
+        两道门的 conjunction：
+          门① `_can_fuse_attn_mhc`（deepseek_v4.py:4441，load 时定死）
+              要求 tp_size == attn_tp_size == 4
+              ★ 本仓 tp_size=8、attn_tp_size=1（8 卡全给 CP）⇒ 不成立
+              它内部还含 `can_fuse_post(cfg)`，要求 is_blackwell 且 not cp_prefill
+              ★ 本仓两条都不满足
+          门② `can_fuse_all_reduce`：要求 ca_comm push plane（CustomAllReduceV2）
+              + rows<=384 ★ 本仓无 push plane ⇒ 直接 False
+      · `and` 短路 ⇒ 门① False 时门② 连调用都不发生
       ⇒ 本仓恒走分支②（普通 Tensor → _post_fusion）。
+      ⇒ 换句话说：分支①这段代码在本仓是死代码，但它不是"未被使用"，
+        而是"三道门都过不了"（见 deepseek_v4.py 里 fuse_all_reduce_mhc 处的注释）。
     """
     if isinstance(out, AttnOutput):
         from sglang.kernels.ops.communication.all_reduce_mhc import (

@@ -4624,8 +4624,47 @@ class DeepseekV4DecoderLayer(nn.Module):
                 x.shape[0], self.hc_cfg.hidden
             )
             # ↑ 能否把"注意力输出的 all-reduce"与"mHC 的 post+combine+norm"
-            #   合成一个集合通信 kernel；行数太小/太大都不划算，
-            #   所以 can_fuse_all_reduce 还要看 (tokens, hidden) 的形状。
+            #   合成一个集合通信 kernel（即 run_attn_post 的 AttnOutput 分支）。
+            #
+            # ★★ 三道独立的门，任一不成立即为 False（本仓三条全不成立）：
+            #
+            #   门① `_can_fuse_attn_mhc`（本文件 :4441，cached_property，load 时定死）
+            #        return (tp_size == attn_tp_size == 4
+            #                and wo_b.reduce_results
+            #                and local_boundary.norm_fusable
+            #                and mhc.can_fuse_post(hc_cfg))
+            #        其中 `tp_size == attn_tp_size == 4` 是关键：这条融合是给
+            #        「tp=4 且 attn_tp=4」的部署写的（四个 rank 各持 1/4，
+            #        才需要跨 4 rank 归约）。
+            #        ★ 本仓：tp_size=8、attn_tp_size=1（8 张卡全给 CP）
+            #          ⇒ 8 == 1 == 4 不成立 ⇒ 门① False。
+            #
+            #   门② `mhc.can_fuse_post(hc_cfg)`（mhc.py:995，被门①包含）
+            #        return (is_blackwell and pre_from_prev and mult==4
+            #                and hidden==5120 and attn_dp_size==1 and not cp_prefill)
+            #        ★ 本仓：is_blackwell=False（HCU）且 cp_prefill=True
+            #          ⇒ 两处都不满足。
+            #
+            #   门③ `can_fuse_all_reduce(rows, hidden)`（动态，按 batch 判）
+            #        if all_reduce_fusion.get_registered_comm(tp_size) is None:
+            #            return False            ← 需要 ca_comm push plane
+            #        return (rows <= 384 and rows <= num_push_blocks and fits_push_slot)
+            #        ★ 本仓：HCU 没有 CustomAllReduceV2 的 push plane
+            #          ⇒ get_registered_comm 返回 None ⇒ 直接 False。
+            #
+            # ★ 因为 `and` 短路，门① False 时门③ 连调用都不会发生 ——
+            #   所以「行数太小/太大都不划算」这条 dynamic 判据在本仓是死代码。
+            #
+            # ★ 后果链（本仓恒为 False）：
+            #     fuse_all_reduce_mhc=False
+            #       → self_attn(..., defer_all_reduce=False)
+            #       → MQALayer.forward 自己做完 attn_tp all-reduce（或 attn_tp=1 时无需）
+            #       → 返回普通 Tensor，不产生 AttnOutput
+            #       → run_attn_post 的 AttnOutput 分支永不进入
+            #       → all_reduce_mhc_post_combine_norm 永不调用
+            #       → combine 的 HcQuantized 短路永不命中（HcNormed 仅 Mega 可产）
+
+
             with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
                 # ↑ 上下文管理器：decode 时临时换成另一套 TP 划分（attn_tp 与
                 #   tp 不同），退出即还原。

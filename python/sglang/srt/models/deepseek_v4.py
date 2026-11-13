@@ -3818,12 +3818,28 @@ class DeepseekV4DecoderLayer(nn.Module):
         ) = make_hc_mixing_params(hc_mult, config.hidden_size)
         self.rms_norm_eps = config.rms_norm_eps
         self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
+        # ★ 这个开关只控制【eager forward 里的跨层 post+pre】那一条融合
+        #   （apply_mhc_post_pre_boundary：aiter/Triton → TileLang → 未融合），
+        #   它【不控制】另外两套，别把它当成"mHC 融合总闸"：
+        #     · hc_boundary_fused（控制流融合，SGLANG_HCU_FUSED_MHC_BOUNDARY）
+        #     · mhc_mega_boundary（数据流融合，SGLANG_HCU_MEGA_MHC_OPT）
+        #
+        #   它在 V4.1 上恒为 False，但那只表示"eager 的 post+pre 不适用"，
+        #   【不代表没有融合】——V4.1 走的是 _forward_layers_hc_pre_from_prev，
+        #   那条路上有 _post_fusion 的 Mega 分支（其七条门槛里没有本变量）。
         self.use_fused_mhc_post_pre = (
             is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu()
         )
         # The fused post+pre boundary bakes in the same-sublayer pre-mix.
         self.hc_pre_from_prev_sublayer = config.hc_pre_from_prev_sublayer
         if self.hc_pre_from_prev_sublayer:
+            # ★ 两者同源、方向相反：pre_from_prev=True ⇒ 关掉「旧方案」
+            #   （同子层 pre-mix 的跨层 post+pre），同时启用「新方案」
+            #   （HcState 错位流水 + Mega）。
+            #   ⇒ 看到这里被置 False，不要推断"V4.1 没有融合"。
+            #   真正决定 Mega 能否生效的是：
+            #     next.hc 非空 + next.hc.fn_packed 非空 + mode 非空
+            #     （外加 deepgemm 提供 mega_mhc）。
             self.use_fused_mhc_post_pre = False
         self.attn_norm_fp8_operand = self.ffn_norm_fp8_operand = False
         self.attn_norm_int8_operand = self.ffn_norm_int8_operand = False
@@ -6715,6 +6731,12 @@ class DeepseekV4Model(nn.Module):
                 forward_batch=forward_batch,
             )
         else:
+            # ★ V4.1（hc_pre_from_prev_sublayer=True）走的是第一个 if 分支
+            #   （_forward_layers_hc_pre_from_prev），永远到不了这里 ⇒
+            #   use_fused_mhc_post_pre 对 V4.1 的融合语义【毫无影响】。
+            #   V4.1 的融合在另一条路上：_post_fusion 的 Mega 分支，
+            #   门槛是 next.hc.fn_packed / mode / dtype，与本变量无关。
+            #   ⇒ 本节及以下所有 use_fused 分支，服务的是 V4 Pro / 其他 eager 路径。
             use_fused = self.use_fused_mhc_post_pre
             prev_residual, prev_post, prev_comb = None, None, None
             last_layer = None

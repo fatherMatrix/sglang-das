@@ -1315,11 +1315,66 @@ def run_moe_post(
     """The MoE post. A deferred finalize the push plane can carry rides the
     collective kernel (finalize + shared add + all-reduce, quantizing ``next``'s
     input when a boundary is given); anything else is finalized here and takes
-    the plain post."""
+    the plain post.
+
+    ★ 这是 FFN 子层的 P 段，与 run_attn_post 对称（都产出新的 HcState），
+      但多一层复杂度：MoE 的输出可能是**未 finalize 的 handle**，而不是 Tensor。
+
+      两种输入形态：
+        · torch.Tensor  —— 普通 MoE 输出（已 finalize、已归约）
+        · MoEOutput     —— 带 routed/shared 的未完成句柄：
+                            routed 可能是 deferred finalize（push plane 可承运），
+                            shared 可能是 replicated（跨 TP 只应计一次）
+
+    ★★ 三条路（按"能融多深"从强到弱）：
+
+      路径①【push-plane 融合】—— 一个集合通信 kernel 干完
+        门槛三连：out 是 MoEOutput
+                  and is_deferred_finalize(out.routed)   ← 句柄可被承运
+                  and can_fuse_all_reduce(真实 token 数, hidden)
+        真实 token 数取 out.routed.expert_weights.shape[0]，**不是** gemm2_out 的行数
+          （后者是展开的 [T × top_k(padded)]，会把 plane 负载高估约 6 倍）
+        内部再分两支：
+          ①a（+ accepts_mxfp8 + norm_fusable + rows<=128）
+              → moe_finalize_all_reduce_mhc_post_combine_norm_quant
+              → 返回 HcQuantized（normed + 已打散），下一子层连量化都不用做
+              ★ 128 是量化 epilogue 的 batch 上限，不是融合本身的上限
+          ①b（其余情况）
+              → moe_finalize_all_reduce_mhc_post
+              → 返回 HcState(updated, pre)，input 为空
+        注意：两条支路都**不产 stats**（不做下一子层的 mixing），
+              所以下一子层的 triplet 仍要自己算。
+
+      路径②【自己 finalize】—— out 是 MoEOutput 但融不了
+        post_experts_all_reduce(pieces.get_merged())  ← 先做 routed 的 TP 归约
+        再把 replicated 的 shared 加回来
+          ★ 顺序不能反：shared 是「各 rank 相同」的，必须在归约**之后**加，
+            否则会被算 TP 次
+        之后落到路径③。
+
+      路径③【交给 _post_fusion】—— out 已是普通 Tensor，或刚被路径② finalize
+        coefficients = _compute_triplet(...)  →  _post_fusion(...)
+          ⇒ 这里才有 Mega 的机会（见 _post_fusion 的三条路）
+
+    ★★ 本仓（HCU）实际走向：
+      · 路径①需要 ca_comm push plane（CustomAllReduceV2）⇒ HCU 无 ⇒ 不可达
+      · 路径②要求 out 是 MoEOutput；而本仓 megamoe 路径下 return_moe_output
+        恒 False（见 deepseek_v4.py 的 forward_mega_moe）⇒ out 是普通 Tensor
+        ⇒ 也不进入
+      ⇒ 恒走路径③ → _post_fusion
+
+    ★★★ 一个已知缺口（G3）：本函数**没有 mode 参数**，末尾调用
+        _post_fusion(hc, out, residual, coefficients, next)   ← 少第六个实参
+      于是 _post_fusion 里 mode 取默认值 None，而它的 Mega 分支要求
+      `mode is not None` ⇒ **层间 Mega（FFN → 下一层 ATTN）永远不会命中**。
+      补齐方法是给本函数加 mode 形参并透传，调用处传 forward_batch.forward_mode
+      （对应优化分支的 7e1c42f702）。加之前，任何"层间 Mega 已生效"的判断都不成立。
+    """
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         can_fuse_all_reduce,
     )
 
+    # ── 路径①：push-plane 融合（finalize + shared add + all-reduce 一个 kernel）──
     if (
         isinstance(out, MoEOutput)
         and is_deferred_finalize(out.routed)
@@ -1338,6 +1393,8 @@ def run_moe_post(
             post_mix,
             comb,
         )
+        # 子路径①a：能顺手量化下一子层输入（accepts_mxfp8 在本仓恒 False，
+        # 因为 mxfp8_dense_backend 只认 FlashInfer）
         if (
             next is not None
             and next.accepts_mxfp8
@@ -1365,8 +1422,10 @@ def run_moe_post(
             moe_finalize_all_reduce_mhc_post,
         )
 
+        # 子路径①b：只做 finalize + post（不折下一子层的 norm / 不量化）
         _, updated = moe_finalize_all_reduce_mhc_post(*args, world_size=world_size)
         return HcState(updated, pre)
+    # ── 路径②：自己 finalize（MoEOutput 但融不了）──
     if isinstance(out, MoEOutput):
         from sglang.srt.layers.moe import post_experts_all_reduce
         from sglang.srt.layers.moe.utils import should_add_replicated_moe_output
@@ -1381,5 +1440,9 @@ def run_moe_post(
             and should_add_replicated_moe_output()
         ):
             out += pieces.shared
+    # ── 路径③：交给 _post_fusion（Mega 只在这条路上有机会）──
+    #    ★ 注意这里**没有 mode 实参** ⇒ _post_fusion 收到 None
+    #      ⇒ 它的 Mega 分支（要求 mode is not None）永不命中 ⇒ 层间 Mega 不生效。
+    #      这是 G3 缺口，见 docstring 末段。
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
     return _post_fusion(hc, out, residual, coefficients, next)

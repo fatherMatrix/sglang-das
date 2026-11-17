@@ -4270,8 +4270,16 @@ class DeepseekV4AttnBackend(
 
         ★ 为什么必须给"全集"而不是 top-k：挑选要求先给全部候选打分，打分要求
           先反量化全部，反量化要求先搬全部页 —— 只搬选中页会构成循环依赖。
-        ★ HCU 上不会被调用（入口 _forward_prefill_sparse 被 `if not _is_hcu` 挡住），
-          所以 sparse_prefill_cache 恒为 None（见调用方 maybe_prefetch_* 的注释）。
+        ★ HCU 上【会】走到这里（此前注释写反了，已更正）：
+          _should_use_sparse_prefill 的门槛只有
+            not _is_sm120
+            and (allow_cp or not dsa_use_prefill_cp(...) or explicit_cp_override)
+            and (q.shape[0] > _LARGE_INDEXER_QUERY_THRESHOLD
+                 or SGLANG_OPT_FLASHMLA_SPARSE_PREFILL)
+          —— 没有 not _is_hcu()。本仓显式开 FLASHMLA_SPARSE_PREFILL=1
+          ⇒ 走 _forward_prefill_sparse ⇒ 走本函数。
+          而 a6e47b07fe 给 build_swa_token_ids 加的 `if is_hcu(): return
+          dsv41_build_swa_token_ids(...)` 正好证明 HCU 上确实会调用它。
         """
         seq_lens_cpu = forward_batch.seq_lens_cpu
         assert seq_lens_cpu is not None

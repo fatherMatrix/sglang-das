@@ -1747,6 +1747,12 @@ class MQALayer(MqaAttentionBase):
         else:
             kv, _ = self.wkv(x)
         kv = kv.contiguous()
+        # ★ 这里决定了「KV cache 里存的是带 RoPE 的 K」：
+        #   norm 与 RoPE 在【同一个 kernel】里做完，然后整块 512 维（448 nope + 64 rope）
+        #   原样写进池。inverse 缺省 = False ⇒ 正向旋转。
+        #   ⇒ 读出侧不再旋转；attention 直接拿这份已旋的 K 与已旋的 Q 点积。
+        #   ⇒ 也正因为 V 与 K 共用这份 cache，attention 输出 o 的 rope 段才需要
+        #      在 wo_a 之前逆旋转回来（见 _forward_output 一带的 inverse=True）。
         fused_norm_rope_inplace(
             kv,
             self.kv_norm.weight.data,
@@ -3560,7 +3566,30 @@ class MQALayer(MqaAttentionBase):
                     qk_nope_dim=self.qk_nope_head_dim,
                 )
             elif inv_rope is None and not fuse_rope_wo_a:
-                # The fused path folds this in; it must not run twice.
+                # ── 这里是全链路唯一的【逆向】RoPE：把 attention 输出 o 的 rope 段转回来 ──
+                #
+                # 为什么 o 的 rope 段"带着旋转"：
+                #   MLA 把 K 和 V 合并在【同一份 512 维 cache】里（448 nope + 64 rope），
+                #   写入前 rope 段已经做过正向 RoPE（见下方 _forward_prepare_* 里
+                #   fused_norm_rope_inplace，inverse 缺省即正向）。
+                #   attention 算的是 o = Σ_j softmax(Q·K)_j · V_j，
+                #   而 V_j 就来自这份 cache ⇒ V 的 rope 段也是已旋转的
+                #   ⇒ o 的 rope 段 = Σ w·(旋转过的 V_rope) = 旋转过的加权和。
+                #
+                # 为什么必须转回来：
+                #   wo_a（o_proj 的前半，把 o 吸收到低秩 o 空间）的权重是在【未旋转】
+                #   的表示上训练的。不逆旋的话，wo_a 看到的 rope 段被位置污染，
+                #   等价于对最后 64 维乘了错误的旋转矩阵 ⇒ 数值错，但不报错。
+                #
+                # 三个约束：
+                #   ① 只旋最后 qk_rope_head_dim = 64 维；前 448 维（nope）从头到尾没旋过，
+                #      不能整块 512 维一起逆旋
+                #   ② 用同一个 freqs_cis + positions，数学上是共轭（角度取负）
+                #   ③ 只能在 wo_a 之前做，且【只能做一次】——
+                #      fused_rope_wo_a_bf16 / _wo_a_fp8_mxscale_fused_invrope 已经把
+                #      逆旋折进 GEMM 的 front end（所以上面用 fuse_rope_wo_a 判断跳过）
+                #
+                # 骨架图：docs/github/sglang-das/dsv41_forward_skeleton.html 的「⑤·1·R RoPE」
                 fused_rope_inplace(
                     o[..., -self.qk_rope_head_dim :],
                     None,
@@ -5770,6 +5799,17 @@ class DeepseekV4Model(nn.Module):
         ):
             self._check_late_layer_tail_readers(forward_batch)
             attn_backend = get_attn_backend()
+            # ── 【skip_late_layers 从哪来】backend 每次 forward 自己算的，不是模型判的 ──
+            #   deepseek_v4_backend.py:4168  init_forward_metadata()
+            #     :4169  self.skip_late_layers = False                                ← 先清零
+            #     :4179  self.skip_late_layers = self._skips_late_layers(forward_batch) ← 真正赋值
+            #   判据 _skips_late_layers()（:2572）三项全真才为 True：
+            #     · self.skip_mid_chunk_decoder（:1887，进程级能力：
+            #         enable_decoder_swa_bounded_replay and SGLANG_DSV41_SKIP_MID_CHUNK_DECODER）
+            #     · forward_batch.forward_mode == ForwardMode.EXTEND      （MIXED 不算）
+            #     · all(orig_seq_len - seq_len >= SWA_WINDOW)             （SWA_WINDOW = 128，:208）
+            #   同一函数里 tail_forward_metadata 的条件是 `not skip_late_layers` →
+            #   两者互为镜像：True 时 tail 必为 None；False 时 tail 才可能被建出来。
             if getattr(attn_backend, "skip_late_layers", False):
                 # A mid-chunk prefill: nothing reads the later layers' rows.
                 end_layer = self.late_layer_start

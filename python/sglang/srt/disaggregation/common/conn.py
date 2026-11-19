@@ -2657,6 +2657,17 @@ class CommonKVReceiver(BaseKVReceiver):
         with self._lifecycle_lock:
             return self._poll()
 
+    # ==========================================================================
+    # ★★★ decode 侧 receiver 的状态机（每个请求每轮调度都会走一次）
+    #
+    # 三条分支：
+    #   · Success / Failed            → 记到 conclude_state，之后直接返回
+    #   · Bootstrapping（+ 已开始等）  → 用 wait_timeout 计时（这里不是 300s 那条）
+    #   · WaitingForInput             → ★ _check_waiting_timeout()：本次故障的 300s
+    #
+    # ★ 注意 init_time 在第一次看到 WaitingForInput 时被重置为 time.time()，
+    #   所以 300s 是从"prefill 已注册、开始等 KV"那一刻算起，不含 bootstrap。
+    # ==========================================================================
     def _poll(self) -> KVPoll:
         if self.conclude_state is not None:
             return self.conclude_state
@@ -2889,6 +2900,20 @@ class CommonKVReceiver(BaseKVReceiver):
     ):
         raise NotImplementedError
 
+    # ==========================================================================
+    # ★★★ 整个 PD 链路上【唯一】的请求级 deadline：默认 300s
+    #      SGLANG_DISAGGREGATION_WAITING_TIMEOUT（environ.py，本部署未覆盖）
+    #
+    # 触发条件：status 一直是 WaitingForInput 且已等满 300s。
+    # 触发后：record_failure("timed out after 300.0s in KVPoll.WaitingForInput")
+    #        → update_status(Failed) → 由 decode 侧打印
+    #        "Decode transfer failed for request rank=... KVTransferError(...)"
+    #        → 并把失败通知回传给 prefill（prefill 侧最终只剩 propagated 文案）。
+    #
+    # ★ prefill 侧对应的 poll 对 WaitingForInput / Transferring【没有】任何 deadline
+    #   （只有 Bootstrapping 走 _check_bootstrap_timeout）。所以这条 300s 一旦触发，
+    #   表现为"decode 先失败、prefill 后知后觉"，很容易被误读成"prefill 的问题"。
+    # ==========================================================================
     def _check_waiting_timeout(self) -> Optional[KVPoll]:
         if self.init_time is None:
             return None

@@ -1027,6 +1027,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         return ret
 
+    # ==========================================================================
+    # ★★★ 「异步」的真正含义：对 scheduler 线程异步，对 worker 线程同步。
+    #
+    #   batch_transfer_sync 内部 = submitTransfer + 轮询 getBatchTransferStatus 直到完成，
+    #   也就是说【worker 线程会阻塞在这里】，最长约 30s（MC_TRANSFER_TIMEOUT 默认 30s，
+    #   且 start_ts 在重试循环之外只取一次，所以总预算就是 30s，不是 30s×重试次数）。
+    #
+    #   阻塞的后果：该 shard 的 worker 在这 30s 内无法处理同队列的其它 chunk
+    #   （而同队列 = 同一个 decode rank ⇒ 又是一个"只影响某个 DP"的放大器）。
+    #
+    #   返回非 0 时调用方会 _mark_session_failed_and_sync：打 ERROR + 写本地 failure。
+    #   所以"没有 ERROR"是判断"有没有真正发起过 RDMA"的最强线索。
+    # ==========================================================================
     def _transfer_data(self, mooncake_session_id, transfer_blocks):
         if not transfer_blocks:
             return 0
@@ -2903,6 +2916,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         return self._transfer_data(req.mooncake_session_id, transfer_blocks)
 
+    # ==========================================================================
+    # ★★★ 真正执行 KV 传输的线程（每个 shard 一个，本仓 4 个）。
+    #
+    # 循环体：queue.get() → source_event.sync() → 状态检查 → 逐目的 send_kvcache
+    #        →（末块）maybe_send_extra + send_aux → conclude_transfer(Success)
+    #
+    # 三个"无超时"的等待（本仓故障的重点怀疑区）：
+    #   · queue.get()                     空队列永久 park（python 层无 timeout）
+    #   · source_event.synchronize()      HIP event，等 forward 写完 KV
+    #   · wait_event.synchronize()        early-send 路径，等前一块写完
+    #
+    # ★★ 真正会"卡住"的是 C 层的 batch_transfer_sync（同步语义，见 _transfer_data），
+    #    但它有 ~30s 硬上限；一旦超时会返回 -1 → 上层 _mark_session_failed_and_sync
+    #    打 ERROR 并写本地 failure。所以"静默 300s 且无 ERROR"说明【根本没走到它】。
+    #
+    # ★★ conclude_transfer 只在 `if kv_chunk.is_last_chunk:` 分支里调用（约 3440 行之后）。
+    #    is_last_chunk 由 sender 用 curr_idx==num_kv_indices 算出；恒为 False 时
+    #    worker 会正常跑完、却永不 conclude —— 请求既不成功也不失败。
+    # ==========================================================================
     def transfer_worker(
         self,
         queue: FastQueue,
@@ -3888,6 +3920,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
 
+        # ★★ 静默点 ③：room 已被清除或已判 Failed → 直接丢弃这个 chunk。
+        #    room 在 MooncakeKVSender.__init__ 就写入 request_status，
+        #    正常路径下不会在 300s 前变成 Failed ⇒ 命中概率低，且至少留了 debug 日志。
         if (
             bootstrap_room not in self.request_status
             or self.check_status(bootstrap_room) == KVPoll.Failed
@@ -3897,6 +3932,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
             return
 
+        # ★★ 静默点 ④：本 rank 没有该 room 的 transfer_infos（dummy rank）→ 直接丢弃，
+        #    【连 debug 都没有】。正常情况下 transfer_infos 由 bootstrap_thread 在收到
+        #    decode 注册时建立，建立完成后 finalize_bootstrap 才会执行（会打
+        #    bootstrap_duration），所以"日志里有 bootstrap_duration"就说明这条不成立。
         if bootstrap_room not in self.transfer_infos:
             # This means that the current rank is a dummy rank for this request,
             # and it has already been marked as success, so there is no need to
@@ -3906,6 +3945,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # NOTE(shangming): sharding according to the dst_infos to make sure
         # requests with the same dst_sessions will be added into the same
         # queue, which enables early abort with failed sessions.
+        #
+        # ★★ 这一行决定了"故障的隔离粒度"：分片键是【目的 session 的端口和】，
+        #    所以发往同一个 decode rank 的 chunk 永远落在同一个 transfer_queue /
+        #    同一个 transfer_worker 上。worker 一旦卡住，就只影响那个 decode rank
+        #    对应的 lane —— 这正是"只有 DP1 挂、其它 DP 正常"的结构性原因之一。
         dst_infos = self.transfer_infos[bootstrap_room].keys()
         session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
         shard_idx = session_port_sum % len(self.transfer_queues)
@@ -4037,6 +4081,20 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
         )
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
+    # ==========================================================================
+    # ★★★ 这个函数【不发送数据】，只做两件事：记账 + 把 chunk 放进内存队列。
+    #
+    #   _prepare_send_indices()：算 slice、累加 curr_idx、判断 is_last_chunk
+    #   add_transfer_request() ：查表 + transfer_queues[shard].put(chunk)
+    #
+    # 全程微秒级：FastQueue 是无界 deque（common/utils.py:196-212），put 不会阻塞，
+    # 也不碰网卡。真正的 RDMA 在另一个线程 transfer_worker 里同步执行。
+    # 所以"send 会不会超时"这个问题不存在 —— 它要么成功投递、要么静默 no-op。
+    #
+    # 两条静默路径：
+    #   ① 这里 should_skip=True（is_dummy_cp_rank，进程级常量）→ 直接 return
+    #   ② add_transfer_request 里的两个 return（见下）
+    # ==========================================================================
     def send(
         self,
         kv_indices: npt.NDArray[np.int32],
@@ -4047,6 +4105,9 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
             self._prepare_send_indices(kv_indices, state_indices)
         )
         if should_skip:
+            # ★ 静默点 ②：dummy CP rank（is_dummy_cp_rank 为真）。
+            #   注意这是【进程级】属性：命中就会让该 rank 的所有请求都不发，
+            #   表现为"所有 DP 都挂"，与"只有某个 DP 挂"的故障形态不符。
             self._source_event = None
             return
 

@@ -852,6 +852,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     )
         return kv_manager
 
+    # ==========================================================================
+    # decode 侧第一段队列：DecodePreallocQueue.queue（等 KV 槽位 + 等 bootstrap）
+    #
+    # add() 做三件事：
+    #   ① _create_receiver_and_enqueue()：建 MooncakeKVReceiver（GET /route 拿 P 的
+    #      并行信息 → _resolve_rank_mapping 算 target_tp_rank / 需要几个 rank 的状态）
+    #   ② _resolve_prefill_dp_rank()：缓存命中就直接 _init_receiver()（send_metadata）
+    #   ③ 未命中则进 pending_reqs，由 pop_preallocated() 里的 _resolve_pending_reqs()
+    #      慢路径补齐
+    #
+    # ★ 这一段的耗时就是日志里的 bootstrap_duration（≈0.14ms）；
+    #   随后的 alloc_wait_duration 是"等槽位"的时间。
+    # ==========================================================================
     def add(
         self, req: Req, is_retracted: bool = False, is_rebootstrap: bool = False
     ) -> None:
@@ -1489,6 +1502,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for decode_req, prefill_dp_rank in resolved:
             self._init_receiver(decode_req, prefill_dp_rank)
 
+    # ==========================================================================
+    # decode 侧第一段的出队逻辑：把 KV 槽位分好、进入 DecodeTransferQueue
+    #
+    # 对 queue 里每个 DecodeRequest：
+    #   · kv_receiver.poll() 非终态（Bootstrapping/WaitingForInput/Transferring）
+    #       → 留队（这里也跑 300s 的 _check_waiting_timeout）
+    #   · Success → 分配 KV 槽位（early=请求到达即分 / deferred=等 P 发完再分）
+    #       → transfer_queue.add()，进入第二段队列
+    #   · Failed  → failed_reqs（流式输出错误并释放）
+    #
+    # ★ 本仓实测：alloc_wait_duration 只有 2.62ms ⇒ 请求很快就通过了这一段，
+    #   所以本次故障【不在】这里，而在下一段 DecodeTransferQueue。
+    # ==========================================================================
     def pop_preallocated(
         self,
         rids_to_check: Optional[List[str]] = None,
@@ -3603,6 +3629,26 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 return
         release_kv_cache(decode_req.req, self.tree_cache, checkpoint=False)
 
+    # ==========================================================================
+    # ★★★ decode 侧第二段队列：DecodeTransferQueue（槽位已分、等 KV 数据到齐）
+    #       —— 本次故障就卡在这里。
+    #
+    # pop_transferred() 每轮调度调用一次：
+    #   polls = _poll_with_metadata_gate() / _poll_with_staging()
+    #        → poll_and_all_reduce(attn_tp_group)：全 TP 组取同一结论
+    #   · Success → _commit_transfer_to_req() → set_wait_queue_entry_time()
+    #                → 返回 transferred_reqs，由 scheduler 放进 waiting_queue → 解码
+    #   · Failed  → 释放 + 流式输出失败
+    #   · Bootstrapping / WaitingForInput / Transferring → pass（继续等）
+    #
+    # ★★ 300s 的唯一 deadline 就藏在 poll() 里（CommonKVReceiver._poll →
+    #    _check_waiting_timeout）。超时后 record_failure("timed out after 300.0s in
+    #    KVPoll.WaitingForInput")，并把状态置 Failed。
+    #
+    # ★★ 指标陷阱：wait_queue_entry_time 只在成功 commit 时置位，
+    #    所以失败请求打印的 transfer_duration=0.00ms 是【默认值】，
+    #    不代表"传输耗时 0"或"0 字节"。
+    # ==========================================================================
     def pop_transferred(self, rids_to_check: Optional[List[str]] = None) -> List[Req]:
         if not self.queue:
             return []

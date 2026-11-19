@@ -619,6 +619,13 @@ class PrefillBootstrapQueue:
             and StateType.PD_HIDDEN in self.kv_manager.kv_args.state_types
         ):
             req.pd_hidden_max_prefix_len = int(decode_prefix_len)
+        # ★★ num_pages 决定了 sender.init 里的 num_kv_indices，而后者是
+        #    MooncakeKVSender._prepare_send_indices 判断 is_last_chunk 的唯一依据：
+        #        is_last_chunk = (curr_idx == num_kv_indices)
+        #    若 decode_prefix_len 被报成 >= prompt 长度，num_pages 会是 0，而实际
+        #    仍有页要发 ⇒ curr_idx 从 1 开始、永远等不到 0 ⇒ is_last_chunk 恒 False
+        #    ⇒ worker 里 `if kv_chunk.is_last_chunk:` 的 conclude_transfer 永不执行
+        #    ⇒ 请求既不 Success 也不 Failed，静默滞留（本次重点怀疑对象之一）。
         num_pages = self._num_pages_to_send(req, decode_prefix_len)
         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
         req.pending_bootstrap = False
@@ -1703,6 +1710,29 @@ class SchedulerDisaggregationPrefillMixin:
         )
         return True
 
+    # ==========================================================================
+    # PD 分离 prefill 侧的「结果处理中枢」：算完 → 入队 → 投递
+    #
+    # 一个 batch 的每个请求按 req.inflight_middle_chunks 分两条路径：
+    #   ① inflight_middle_chunks <= 0（最后一块，普通请求恒走这条）
+    #        set_prefill_finished_time() →（可能 abort）→ checkpoint_disagg_prefill()
+    #        → ★ append 到 disagg_prefill_inflight_queue（约 1844 行）
+    #        → send_kv_chunk(req, last_chunk=True)（约 1883 行）
+    #   ② inflight_middle_chunks > 0（还有中间块）
+    #        inflight_middle_chunks -= 1；overlap 模式下 send_kv_chunk(last_chunk=False)
+    #        ★ 这条路径【不 append】，因为请求还没到"等传输结论"的阶段
+    #
+    # ★★ 顺序陷阱（本次故障排查的关键）：append 在 send【之前】，且 append 无条件。
+    #    所以"请求已经在 inflight 队列里"【不能】证明"chunk 已经投递出去"——
+    #    send 完全可能是一个静默 no-op（见 _send_kv_chunk 的 should_send 门、
+    #    MooncakeKVManager.add_transfer_request 的两个静默 return）。
+    #    随后的 process_disagg_prefill_inflight_queue 只会 poll 到 WaitingForInput，
+    #    而 prefill 侧对 WaitingForInput 没有 deadline ⇒ 请求无限滞留（300s 由 D 侧兜底）。
+    #
+    # ★ 本仓实测：--disable-overlap-schedule 未开（server_args 里
+    #   disable_overlap_schedule=False），但普通请求只有 1 段（5~12 token，
+    #   page_size=256），因此 inflight_middle_chunks 恒为 0 → 恒走路径 ①。
+    # ==========================================================================
     def process_batch_result_disagg_prefill(
         self: Scheduler,
         batch: ScheduleBatch,
@@ -1841,6 +1871,11 @@ class SchedulerDisaggregationPrefillMixin:
                         continue
 
                 self.checkpoint_disagg_prefill(req)
+                # ★★ 先入队、后投递（下一处 send_kv_chunk 在约 20 行之后）。
+                #    append 无条件：即使 send 什么都不做，请求也会在这里进队列，
+                #    然后每轮 poll 都拿到 WaitingForInput → 一直挂着。
+                #    排查时用 metrics_reporter 的 #inflight-req（= 队列长度，
+                #    含 health check，基线为 1）判断"是否有滞留"。
                 self.disagg_prefill_inflight_queue.append(req)
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
                     req.output_topk_p = draft_input.topk_p[i]
@@ -1880,7 +1915,15 @@ class SchedulerDisaggregationPrefillMixin:
                 ):
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
+                    # ★★ 这里才真正"投递"。注意两点：
+                    #   1) pending_bootstrap 为真时【不投递】—— 该请求是"乐观 prefill"，
+                    #      会留在 inflight 队列里，等 handle_pending_bootstrap() 成功
+                    #      之后由 process_disagg_prefill_inflight_queue() 补发（约 2042 行）。
+                    #   2) send_kv_chunk 内部可能整段 skip（should_send_kv_chunk 为假）
+                    #      或 add_transfer_request 静默 return，此时"入队"已发生、
+                    #      "投递"却没发生 —— 这正是静默挂死的一种形态。
                     self.send_kv_chunk(req, last_chunk=True)
+                # 语义：从此刻起进入"等传输结论"的计时（forward_duration 的分母）。
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -1963,6 +2006,26 @@ class SchedulerDisaggregationPrefillMixin:
         )
         self.maybe_send_health_check_signal()
 
+    # ==========================================================================
+    # prefill 侧的「等结果 + 退役」循环：每轮调度都会调用
+    #
+    # 三个终态分支：
+    #   · WaitingForInput / Transferring → 留在 undone_reqs（★ 没有 deadline）
+    #   · Success  → release_kv_cache + tree_cache.finish + sender.clear() → 出队
+    #   · Failed   → handle_inflight_transfer_failure() → 出队
+    #
+    # ★★ 关键点 1：poll 是【组屏障】。poll_and_all_reduce_attn_cp_tp_group 先 TP、
+    #    再 CP 各做一次 all_reduce，取全组"最差"状态。所以只要一条 lane 卡住，
+    #    8 个 rank 的 ReqTimeStats 会同时显示 300s —— 不能据此说"8 个 rank 都坏了"。
+    #
+    # ★★ 关键点 2：下面的转移指标循环会跳过 FINISH_ABORT。因此失败请求打印出来的
+    #    transfer_total / transfer_speed 是字段默认值 0.00，【不是】"只传了 0 字节"。
+    #    同理 decode 侧的 transfer_duration=0.00ms 也是失败时的默认值。
+    #
+    # ★ 关键点 3：Success 分支里 sender.clear() 会把 room 从 KVManager 的表里摘掉，
+    #    之后同一个 room 号可能被新请求复用（见 common/conn.py update_status 的
+    #    "room 复用"防护）。
+    # ==========================================================================
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def process_disagg_prefill_inflight_queue(
         self: Scheduler,
@@ -1979,6 +2042,11 @@ class SchedulerDisaggregationPrefillMixin:
         success_rids = set(transfer_status[0]) if transfer_status is not None else set()
         failed_rids = set(transfer_status[1]) if transfer_status is not None else set()
 
+        # ★★ 组屏障：TP→CP 两次 all_reduce，组内取最差状态。
+        #    含义：只要有【一个】rank 的 sender 没到 Success/Failed，整组（8 个 rank）
+        #    这一轮都拿不到终态，请求就继续留在队列里。
+        #    副作用：日志里 8 个 rank 的 forward_duration 会同时是 300s，
+        #    不能据此推断"8 个 rank 都卡住"。
         polls = poll_and_all_reduce_attn_cp_tp_group(
             [req.disagg_kv_sender for req in self.disagg_prefill_inflight_queue],
             self.attn_cp_cpu_group,
@@ -2072,6 +2140,13 @@ class SchedulerDisaggregationPrefillMixin:
             req.time_stats.set_completion_time()
 
         for req in done_reqs:
+            # ★★ 失败（FINISH_ABORT）的请求【不计算】KV 传输指标。
+            #    所以这类请求打印的 transfer_total=0.00MB / transfer_speed=0.00GB/s
+            #    是字段默认值，不是"真的传了 0 字节"。判断"有没有传"要看：
+            #      · prefill_finished_time（0.41s 就说明算力没问题）
+            #      · forward_duration（≈300s 说明卡在"等传输结论"）
+            #      · decode 侧 timed out after 300.0s in KVPoll.WaitingForInput
+            #    以及 TE 指标 / py-spy 栈。
             if isinstance(req.finished_reason, FINISH_ABORT):
                 continue
             if req.bootstrap_host == FAKE_BOOTSTRAP_HOST:
@@ -2112,6 +2187,16 @@ class SchedulerDisaggregationPrefillMixin:
 
         return done_reqs
 
+    # ==========================================================================
+    # 把"传输失败"的请求收尾：取 failure_exception()，决定日志级别，然后 abort。
+    #
+    # ★★ 日志级别的陷阱：如果异常来自【别的 rank】（is_from_another_rank），
+    #    这里降级成 logger.debug。因此本次故障里 prefill 侧 WARNING 中看不到
+    #    "Prefill transfer failed for request ..."，只有 Finish 行的
+    #    finish_reason.message 里留了一句 "Failed due to an unknown reason
+    #    from another rank"。
+    #    排查时不要因为"没有 WARNING"就认为 prefill 没失败。
+    # ==========================================================================
     def handle_inflight_transfer_failure(
         self: Scheduler, req: Req
     ) -> Optional[Exception]:
@@ -2127,6 +2212,10 @@ class SchedulerDisaggregationPrefillMixin:
             exc = e
             error_message += f" with exception {e}"
         # Mute error message for propagated exceptions to avoid duplicate logging
+        # ★★ 传播来的异常（is_from_another_rank=True）被降级成 debug：
+        #    decode 超时 → 通知 prefill → prefill 本地没有 failure 记录 →
+        #    failure_exception() 抛出的就是"别人的原因"，于是这里静音。
+        #    结论：prefill 日志里"没有 WARNING"≠"prefill 没失败"。
         if getattr(exc, "is_from_another_rank", False):
             logger.debug(error_message)
         else:
@@ -2477,6 +2566,26 @@ class SchedulerDisaggregationPrefillMixin:
             self.disagg_metadata_buffers.set_kv_checksum(req, value)
         self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
 
+    # ==========================================================================
+    # 把一段（segment）KV 真正交给 sender。"段"来自 chunked prefill / CP 切分，
+    # 普通短 prompt（本仓 5~12 token，page_size=256）只有 1 段。
+    #
+    # 逐段处理：
+    #   ① 算本段的 page_indices（可选：按 CP rank 过滤，ALL_CP_RANKS_TRANSFER=1 时）
+    #   ② ★ should_send_kv_chunk(num_pages, segment_is_last)
+    #        = (num_pages > 0 or last_chunk)
+    #      为假 → 直接 continue：这一段的 chunk【不会被投递】，也没有任何日志。
+    #   ③ sender.send(...) —— 见 MooncakeKVSender.send / add_transfer_request，
+    #      那里还有两个静默 return。
+    #
+    # 收尾：req.start_send_idx = end_idx；维护 disagg_prefill_pending_chunk_rids
+    #      （last_chunk=True 时把 rid 从 pending 集合里摘掉）。
+    #
+    # ★ 注意 last_chunk 参数与 sender 内部的 is_last_chunk 是【两回事】：
+    #    前者是调用方语义（"这是最后一个 segment"），后者是 sender 依据
+    #    curr_idx == num_kv_indices 自己算出来的。二者不一致时，就会出现
+    #    "调用方以为发完了、sender 认为还有后续" ⇒ 永不 conclude。
+    # ==========================================================================
     def _send_kv_chunk(
         self: Scheduler,
         req: Req,
@@ -2704,6 +2813,8 @@ class SchedulerDisaggregationPrefillMixin:
             send_hidden_chunk = (
                 streaming_pd_hidden and has_current_pd_hidden and is_final_segment
             )
+            # ★ 静默跳过点 ①：本段没有页可发（且不是末段）时，什么都不做就 continue。
+            #   没有日志、不改状态 —— 若被跳过的恰好是唯一一段，请求会一直等待。
             should_send_kv_chunk = req.disagg_kv_sender.should_send_kv_chunk(
                 len(page_indices), segment_is_last
             )
